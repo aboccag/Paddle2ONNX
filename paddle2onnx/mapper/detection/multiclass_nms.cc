@@ -14,6 +14,8 @@
 
 #include "paddle2onnx/mapper/detection/multiclass_nms.h"
 
+#include <limits>
+
 namespace paddle2onnx {
 
 REGISTER_MAPPER(multiclass_nms3, NMSMapper);
@@ -24,8 +26,7 @@ int32_t NMSMapper::GetMinOpsetVersion(bool verbose) {
   auto score_info = GetInput("Scores");
   if (score_info[0].Rank() == 2) {
     // LoD form, emitted by the RCNN family: BBoxes [M, C, 4], Scores [M, C].
-    // Handled by ExportForLodInput(), which needs NonZero (opset 9) and
-    // NonMaxSuppression (opset 10).
+    // Handled by ExportForLodInput(), which needs Min over int64 (opset 12).
     if (boxes_info[0].Rank() != 3) {
       Error() << "For LoD input, boxes are expected to be a 3-D tensor of "
                  "shape [M, C, 4], but the rank is "
@@ -38,8 +39,8 @@ int32_t NMSMapper::GetMinOpsetVersion(bool verbose) {
               << score_info[0].shape[1] << "." << std::endl;
       return -1;
     }
-    Logger(verbose, 10) << RequireOpset(10) << std::endl;
-    return 10;
+    Logger(verbose, 12) << RequireOpset(12) << std::endl;
+    return 12;
   }
   if (score_info[0].Rank() != 3) {
     Error() << "Lod Tensor input is not supported, which means the shape of "
@@ -64,8 +65,9 @@ int32_t NMSMapper::GetMinOpsetVersion(bool verbose) {
     return 7;
   }
 
-  Logger(verbose, 10) << RequireOpset(10) << std::endl;
-  return 10;
+  // TopK's largest / sorted attributes and ScatterElements.
+  Logger(verbose, 11) << RequireOpset(11) << std::endl;
+  return 11;
 }
 
 void NMSMapper::KeepTopK(const std::string& selected_indices) {
@@ -255,6 +257,50 @@ void NMSMapper::KeepTopK(const std::string& selected_indices) {
                                                  num_rois_info[0].dtype);
 }
 
+// Paddle keeps the `nms_top_k` best candidates of each class and only then runs
+// NMS over them. ONNX's max_output_boxes_per_class limits what NMS *returns*,
+// so passing nms_top_k there alone lets candidates below the cut survive as
+// extra boxes. This applies the cut first: outside its class's top nms_top_k, a
+// score is replaced by the lowest float, which no score threshold lets through.
+//
+// `scores` is [B, C, M]. When M is known and within nms_top_k the cut cannot
+// remove anything and `scores` is returned as is, leaving the graph unchanged.
+std::string NMSMapper::KeepBestCandidates(const std::string& scores,
+                                          int64_t num_boxes,
+                                          int32_t dtype) {
+  if (nms_top_k_ <= 0 || (num_boxes > 0 && num_boxes <= nms_top_k_)) {
+    return scores;
+  }
+  auto shape = helper_->MakeNode("Shape", {scores})->output(0);
+  auto k = helper_->Constant(
+      {1}, ONNX_NAMESPACE::TensorProto::INT64, nms_top_k_);
+  if (num_boxes <= 0) {
+    // TopK refuses a k above the axis size. ReduceMin rather than Min, which
+    // takes int64 only from opset 12.
+    auto m = helper_->Slice(shape, {0}, {2}, {3});
+    auto both = helper_->MakeNode("Concat", {m, k});
+    AddAttribute(both, "axis", int64_t(0));
+    if (OnnxHelper::GetOpsetVersion() >= 18) {
+      k = helper_->MakeNode("ReduceMin", {both->output(0), helper_->Constant(
+              {1}, ONNX_NAMESPACE::TensorProto::INT64, int64_t(0))})->output(0);
+    } else {
+      auto least = helper_->MakeNode("ReduceMin", {both->output(0)});
+      AddAttribute(least, "axes", std::vector<int64_t>(1, 0));
+      k = least->output(0);
+    }
+  }
+  auto best = helper_->MakeNode("TopK", {scores, k}, 2);
+  AddAttribute(best, "axis", int64_t(2));
+  AddAttribute(best, "largest", int64_t(1));
+  AddAttribute(best, "sorted", int64_t(1));
+  auto lowest = helper_->ConstOfShape(
+      shape, GetOnnxDtype(dtype), std::numeric_limits<float>::lowest());
+  auto cut = helper_->MakeNode(
+      "ScatterElements", {lowest, best->output(1), best->output(0)});
+  AddAttribute(cut, "axis", int64_t(2));
+  return cut->output(0);
+}
+
 // Two-stage detectors run NMS over per-class boxes: BBoxes is [M, C, 4] and
 // Scores is [M, C], with no batch dimension (batch size is 1 by construction).
 //
@@ -294,6 +340,9 @@ void NMSMapper::ExportForLodInput() {
   // [M, C] -> [C, M] -> [C, 1, M]
   auto scores_by_class =
       helper_->Unsqueeze(helper_->Transpose(score_info[0].name, {1, 0}), {1});
+
+  scores_by_class = KeepBestCandidates(
+      scores_by_class, score_info[0].shape[0], score_info[0].dtype);
 
   // Paddle spells "no per-class limit" as nms_top_k <= 0, but ONNX reads a
   // non-positive max_output_boxes_per_class as "select nothing" — so fall back
@@ -453,11 +502,14 @@ void NMSMapper::Opset10() {
   auto nms_top_k =
       helper_->Constant({1}, ONNX_NAMESPACE::TensorProto::INT64, nms_top_k_);
 
+  auto scores = KeepBestCandidates(
+      score_info[0].name, score_info[0].shape[2], score_info[0].dtype);
+
   auto selected_box_index = MapperHelper::Get()->GenName("nms.selected_index");
   if (normalized_) {
     helper_->MakeNode("NonMaxSuppression",
                       {boxes_info[0].name,
-                       score_info[0].name,
+                       scores,
                        nms_top_k,
                        nms_threshold,
                        score_threshold},
@@ -475,7 +527,7 @@ void NMSMapper::Opset10() {
     AddAttribute(new_boxes, "axis", int64_t(2));
     helper_->MakeNode("NonMaxSuppression",
                       {new_boxes->output(0),
-                       score_info[0].name,
+                       scores,
                        nms_top_k,
                        nms_threshold,
                        score_threshold},

@@ -70,6 +70,10 @@ class NMSMapper : public Mapper {
 
   int32_t GetMinOpsetVersion(bool verbose) override;
   void KeepTopK(const std::string& selected_indices);
+  // Cuts each class to its nms_top_k best scores, as Paddle does before NMS.
+  std::string KeepBestCandidates(const std::string& scores,
+                                 int64_t num_boxes,
+                                 int32_t dtype);
   void Opset10() override;
   void ExportForTensorRT();
   // Handles the LoD form produced by two-stage detectors, where the boxes are
