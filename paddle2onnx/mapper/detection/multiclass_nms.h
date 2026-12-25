@@ -35,11 +35,9 @@ class NMSMapper : public Mapper {
     GetAttr("nms_threshold", &nms_threshold_);
     GetAttr("score_threshold", &score_threshold_);
     GetAttr("nms_eta", &nms_eta_);
-    // The `nms_top_k` in Paddle and `max_output_boxes_per_class` in ONNX share
-    // the same meaning But the filter process may not be same Since NMS is just
-    // a post process for Detection, we are not going to export it with exactly
-    // same result. We will make a precision performance in COCO or Pascal VOC
-    // data later.
+    // Paddle's `nms_top_k` limits the candidates before NMS, while ONNX's
+    // `max_output_boxes_per_class` limits what NMS returns: see
+    // KeepBestCandidates().
     GetAttr("nms_top_k", &nms_top_k_);
     GetAttr("background_label", &background_label_);
     GetAttr("keep_top_k", &keep_top_k_);
@@ -58,11 +56,9 @@ class NMSMapper : public Mapper {
     GetAttr("nms_threshold", &nms_threshold_);
     GetAttr("score_threshold", &score_threshold_);
     GetAttr("nms_eta", &nms_eta_);
-    // The `nms_top_k` in Paddle and `max_output_boxes_per_class` in ONNX share
-    // the same meaning But the filter process may not be same Since NMS is just
-    // a post process for Detection, we are not going to export it with exactly
-    // same result. We will make a precision performance in COCO or Pascal VOC
-    // data later.
+    // Paddle's `nms_top_k` limits the candidates before NMS, while ONNX's
+    // `max_output_boxes_per_class` limits what NMS returns: see
+    // KeepBestCandidates().
     GetAttr("nms_top_k", &nms_top_k_);
     GetAttr("background_label", &background_label_);
     GetAttr("keep_top_k", &keep_top_k_);

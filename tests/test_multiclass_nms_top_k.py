@@ -29,9 +29,9 @@ import pytest
 
 
 class Net(paddle.nn.Layer):
-    def __init__(self, top_k, normalized, background, lod):
+    def __init__(self, top_k, normalized, background, lod, threshold):
         super().__init__()
-        self.args = (0.05, top_k, 100, 0.5, normalized, 1.0, background)
+        self.args = (threshold, top_k, 100, 0.5, normalized, 1.0, background)
         self.lod = lod
 
     def forward(self, boxes, scores):
@@ -65,8 +65,10 @@ def convert(net, specs, path, opset):
 
 
 def run(tmp_path, top_k, num_boxes=200, declared=None, normalized=True,
-        background=-1, lod=False, opset=14, scores=None):
-    boxes, falling = heaps(num_boxes, 3)
+        background=-1, lod=False, opset=14, scores=None,
+        boxes=None, threshold=0.05):
+    heap_boxes, falling = heaps(num_boxes, 3)
+    boxes = heap_boxes if boxes is None else boxes
     scores = falling if scores is None else scores
     m = -1 if declared == "dynamic" else num_boxes
     if lod:
@@ -76,7 +78,7 @@ def run(tmp_path, top_k, num_boxes=200, declared=None, normalized=True,
     else:
         boxes, scores = boxes[None], scores[None]
         shapes = [1, m, 4], [1, 3, m]
-    net = Net(top_k, normalized, background, lod)
+    net = Net(top_k, normalized, background, lod, threshold)
     want = net(paddle.to_tensor(boxes), paddle.to_tensor(scores))[0].numpy()
     specs = [paddle.static.InputSpec(s, "float32", n)
              for s, n in zip(shapes, ("boxes", "scores"))]
@@ -99,6 +101,22 @@ def test_cut_before_nms(tmp_path, lod, normalized, declared):
     want, got, _ = run(tmp_path, 40, declared=declared,
                        normalized=normalized, lod=lod)
     assert len(want) == 12  # 4 heaps of 10 candidates, 3 classes
+    assert_same(want, got)
+
+
+@pytest.mark.parametrize("lod", [False, True])
+@pytest.mark.parametrize("threshold", [0.05, -1.0])
+def test_exactly_top_k_boxes_when_none_overlap(tmp_path, lod, threshold):
+    """No box suppresses another, so the count is the cut itself. With all
+    scores negative, a box cut away must rank below them, not at 0."""
+    i = np.arange(60)
+    x, y = (i % 10) * 30.0, (i // 10) * 30.0
+    boxes = np.stack([x, y, x + 20, y + 20], 1).astype("float32")
+    _, scores = heaps(60, 3)
+    scores = scores if threshold > 0 else scores - 0.96
+    want, got, _ = run(tmp_path, 7, num_boxes=60, boxes=boxes, lod=lod,
+                       scores=scores, threshold=threshold)
+    assert len(want) == 21
     assert_same(want, got)
 
 
