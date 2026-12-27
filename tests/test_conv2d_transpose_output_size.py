@@ -19,7 +19,7 @@ import onnx
 import paddle
 import paddle.nn.functional as F
 import pytest
-from program_parity import check, convert, static
+from program_parity import check, convert, run_onnx, static
 
 ATOL = 2e-5
 
@@ -180,3 +180,38 @@ def test_same_padding_without_a_size(tmp_path, kernel, stride, dilation,
         == max(kernel - s + output_padding, 0)
         for i, s in zip((n, n + 2), strides))
     assert any(a.name == "auto_pad" for a in node.attribute) == right
+
+
+@pytest.mark.parametrize("depthwise", [False, True])
+@pytest.mark.parametrize("kernel,stride,dilation", [
+    (1, 1, 1), (3, 1, 1), (1, 2, 1), (2, 2, 1), (3, 2, 1), (4, 2, 1), (2, 3, 1),
+    (3, 3, 1), (3, 1, 2), ((1, 3), (1, 2), 1), ((3, 1), (1, 2), 1)])
+def test_warning_of_same_padding_on_a_dynamic_size(tmp_path, capfd, kernel, stride,
+                                                   dilation, depthwise):
+    """Given exactly when the output is wrong at one of the sizes."""
+    h, w = kernel if isinstance(kernel, tuple) else (kernel, kernel)
+
+    class Same(paddle.nn.Layer):
+        def __init__(self):
+            super().__init__()
+            self.w = self.create_parameter([4, 1 if depthwise else 2, h, w])
+
+        def forward(self, x):
+            return F.conv2d_transpose(x, self.w, stride=stride, padding="SAME",
+                                      dilation=dilation,
+                                      groups=4 if depthwise else 1)
+
+    net = Same()
+    feeds = [[image(2, 4, n, m)] for n, m in [(6, 6), (5, 6), (6, 5), (7, 8), (8, 7)]]
+    path = convert(net, dynamic(feeds[0]), tmp_path)
+    out = capfd.readouterr()
+    node, = [m for m in onnx.load(path).graph.node if m.op_type == "ConvTranspose"]
+    assert any(a.name == "auto_pad" for a in node.attribute)
+    wrong = False
+    for feed in feeds:
+        want, got = net(paddle.to_tensor(feed[0])).numpy(), run_onnx(path, feed)[0]
+        wrong |= want.shape != got.shape or not np.allclose(want, got, atol=ATOL)
+    text = out.out + out.err
+    name = "depthwise_conv2d_transpose" if depthwise else "pd_op.conv2d_transpose"
+    assert (f"{name}] SAME padding on a dynamic size" in text) == wrong
+    assert ("not a multiple of the stride" in text) == wrong

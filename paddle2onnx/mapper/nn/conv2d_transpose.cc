@@ -80,6 +80,30 @@ bool Conv2dTransposeMapper::ResolveSamePadding(bool has_output_size) {
   return true;
 }
 
+bool Conv2dTransposeMapper::MayMissSamePadding() {
+  auto input_shape = GetInput("Input")[0].shape;
+  auto kernel_shape = GetInput("Filter")[0].shape;
+  if (input_shape[2] > 0 && input_shape[3] > 0) return false;
+  if (dilations_[0] != 1 || dilations_[1] != 1) return true;
+  const int64_t zero = 0;
+  for (int i = 0; i < 2; ++i) {
+    const int64_t in = input_shape[i + 2], k = kernel_shape[i + 2];
+    const int64_t s = strides_[i];
+    const int64_t extra =
+        output_padding_.empty()
+            ? 0
+            : output_padding_[i % output_padding_.size()];
+    // Paddle pads k - rest, where rest is what the last stride covers.
+    for (int64_t rest = 1; rest <= s; ++rest) {
+      if (in > 0 && (in - rest) % s != 0) continue;
+      if (std::max(k - rest, zero) != std::max(k - s + extra, zero)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 std::vector<int64_t> Conv2dTransposeMapper::ExtraOutput() {
   auto size = ConstantOutputSize();
   auto input_shape = GetInput("Input")[0].shape;
@@ -141,6 +165,13 @@ int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
 
 void Conv2dTransposeMapper::Opset7() {
   bool has_output_size = HasOutputSize();
+  if (in_pir_mode && !has_output_size && padding_algorithm_ == "SAME" &&
+      MayMissSamePadding()) {
+    Warn() << "SAME padding on a dynamic size: the output can differ from "
+              "Paddle's. It is too large when the size is not a multiple of "
+              "the stride. Export with a fixed size to avoid it."
+           << std::endl;
+  }
   if (in_pir_mode && padding_algorithm_ == "SAME") {
     // Where auto_pad says it all, there is no output_size left to see to.
     has_output_size = ResolveSamePadding(has_output_size) && has_output_size;

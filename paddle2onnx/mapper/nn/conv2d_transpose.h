@@ -94,6 +94,8 @@ class Conv2dTransposeMapper : public Mapper {
   // Paddle's SAME padding for a known input size, as explicit padding. False,
   // and nothing changes, where ONNX's auto_pad says the same.
   bool ResolveSamePadding(bool has_output_size);
+  // Whether auto_pad can differ from Paddle's SAME padding on a dynamic size.
+  bool MayMissSamePadding();
   // The rows and columns output_size adds at the end, empty when they depend
   // on a dynamic size.
   std::vector<int64_t> ExtraOutput();
