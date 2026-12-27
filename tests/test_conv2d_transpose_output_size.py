@@ -15,6 +15,7 @@
 """conv2d_transpose with output_size, compared with Paddle."""
 
 import numpy as np
+import onnx
 import paddle
 import paddle.nn.functional as F
 import pytest
@@ -113,9 +114,40 @@ def test_output_padding_still_works(tmp_path):
     check(Net(output_padding=1), x, tmp_path, dynamic(x), atol=ATOL)
 
 
-def test_same_padding_with_a_size_is_refused(tmp_path, capfd):
-    x = [image(2, 4, 5, 7), image(1, 1, 10, 14)]
+@pytest.mark.parametrize("stride,dilation", [(2, 1), (3, 1), ((1, 2), 1), (2, 2), (1, 2)])
+@pytest.mark.parametrize("kernel", [2, 3, 4, 5])
+def test_same_padding(tmp_path, kernel, stride, dilation):
+    """Paddle pads by the input's size, and ignores the dilation."""
+    strides = stride if isinstance(stride, tuple) else (stride, stride)
+    for i, (h, w) in enumerate([(5, 7), (6, 8), (7, 6)]):
+        low = [(n - 1) * s + kernel - max(((n + s - 1) // s - 1) * s + kernel - n, 0)
+               for n, s in zip((h, w), strides)]
+        for j, size in enumerate({tuple(l + s - 1 for l, s in zip(low, strides)),
+                                  tuple(low)}):
+            x = [image(2, 4, h, w)]
+            folder = tmp_path / f"{i}{j}"
+            folder.mkdir()
+            check(Net(list(size), kernel, stride, "SAME", dilation), x, folder,
+                  static(x), atol=ATOL)
+
+
+@pytest.mark.parametrize("n", [5, 6, 7, 8])
+@pytest.mark.parametrize("kernel", [2, 3, 4, 5])
+def test_same_padding_doubles_the_size(tmp_path, kernel, n):
+    x = [image(2, 4, n, n)]
+    path = check(Net([2 * n, 2 * n], kernel, 2, "SAME"), x, tmp_path, static(x),
+                 atol=ATOL)
+    node = [m for m in onnx.load(path).graph.node if m.op_type == "ConvTranspose"][0]
+    # The graph is only another one where auto_pad was wrong.
+    auto_pad = any(a.name == "auto_pad" for a in node.attribute)
+    assert auto_pad == (kernel % 2 == 0 or n % 2 == 0)
+
+
+@pytest.mark.parametrize("size", ["input", [10, 14]])
+def test_same_padding_on_a_dynamic_size_is_refused(tmp_path, capfd, size):
+    x = [image(2, 4, 5, 7), image(1, 1, 10, 14)][:2 if size == "input" else 1]
     with pytest.raises(Exception):
-        convert(Net("input", padding="SAME"), dynamic(x), tmp_path)
+        convert(Net(size, padding="SAME"), dynamic(x), tmp_path)
     captured = capfd.readouterr()
-    assert "SAME padding is not supported" in captured.out + captured.err
+    assert "SAME padding is not supported on a dynamic size" in (
+        captured.out + captured.err)

@@ -14,6 +14,7 @@
 
 #include "paddle2onnx/mapper/nn/conv2d_transpose.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -32,12 +33,40 @@ std::vector<int64_t> Conv2dTransposeMapper::ConstantOutputSize() {
 }
 
 bool Conv2dTransposeMapper::HasOutputSize() {
-  if (!in_pir_mode || !HasInput("output_size") ||
-      (strides_[0] == 1 && strides_[1] == 1)) {
+  // A stride of 1 leaves a single size. With SAME, auto_pad also gives it, but
+  // for a dilation, which Paddle then ignores.
+  const bool plain = strides_[0] == 1 && strides_[1] == 1 &&
+                     (padding_algorithm_ != "SAME" ||
+                      (dilations_[0] == 1 && dilations_[1] == 1));
+  if (!in_pir_mode || !HasInput("output_size") || plain) {
     return false;
   }
   // An output_size that was not given is an empty constant.
   return !IsConstantInput("output_size") || !ConstantOutputSize().empty();
+}
+
+bool Conv2dTransposeMapper::ResolveSamePadding() {
+  auto size = ConstantOutputSize();
+  auto input_shape = GetInput("Input")[0].shape;
+  auto kernel_shape = GetInput("Filter")[0].shape;
+  bool is_auto_pad = dilations_[0] == 1 && dilations_[1] == 1;
+  std::vector<int64_t> pads(4);
+  for (int i = 0; i < 2; ++i) {
+    const int64_t in = input_shape[i + 2], k = kernel_shape[i + 2];
+    const int64_t s = strides_[i];
+    const int64_t total =
+        std::max(((in + s - 1) / s - 1) * s + k - in, static_cast<int64_t>(0));
+    pads[i] = total / 2;
+    pads[i + 2] = total - total / 2;
+    // auto_pad gives in * s, and cuts k - s off in two halves.
+    is_auto_pad = is_auto_pad && size[i % size.size()] == in * s && k >= s &&
+                  pads[i] == (k - s) / 2;
+  }
+  if (is_auto_pad) return false;
+  paddings_ = pads;
+  dilations_ = {1, 1};
+  padding_algorithm_ = "EXPLICIT";
+  return true;
 }
 
 std::vector<int64_t> Conv2dTransposeMapper::ExtraOutput() {
@@ -79,9 +108,16 @@ int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
       }
     }
     if (padding_algorithm_ == "SAME") {
-      Error() << "output_size together with SAME padding is not supported."
-              << std::endl;
-      return -1;
+      // Paddle derives the padding from the input's size.
+      auto input_shape = GetInput("Input")[0].shape;
+      if (input_shape[2] <= 0 || input_shape[3] <= 0 ||
+          ConstantOutputSize().empty()) {
+        Error() << "output_size together with SAME padding is not supported on "
+                   "a dynamic size."
+                << std::endl;
+        return -1;
+      }
+      return 7;
     }
     if (ExtraOutput().empty()) {
       Logger(verbose, 10) << "While output_size depends on a dynamic size, "
@@ -93,6 +129,10 @@ int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
 }
 
 void Conv2dTransposeMapper::Opset7() {
+  bool has_output_size = HasOutputSize();
+  if (has_output_size && padding_algorithm_ == "SAME") {
+    has_output_size = ResolveSamePadding();
+  }
   auto kernel_info = GetInput("Filter");
   auto input_info = GetInput("Input");
   auto output_info = GetOutput("Output");
@@ -121,7 +161,7 @@ void Conv2dTransposeMapper::Opset7() {
   // ONNX's output_padding. When their number is not known, compute them all and
   // keep output_size of them.
   std::string output = node->output(0);
-  if (HasOutputSize()) {
+  if (has_output_size) {
     auto extra = ExtraOutput();
     if (extra.empty()) {
       AddAttribute(node,
