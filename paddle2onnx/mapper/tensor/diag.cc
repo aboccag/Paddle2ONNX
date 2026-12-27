@@ -14,8 +14,9 @@
 
 #include "paddle2onnx/mapper/tensor/diag.h"
 
-#include <algorithm>
 #include <string>
+
+#include "paddle2onnx/mapper/tensor/scalar_rank.h"
 
 namespace paddle2onnx {
 REGISTER_PIR_MAPPER(diag, DiagMapper)
@@ -25,6 +26,18 @@ int32_t DiagMapper::GetMinOpsetVersion(bool verbose) {
   if (rank != 1 && rank != 2) {
     Error() << "Only a 1-D or 2-D input is supported, but its rank is " << rank
             << "." << std::endl;
+    return -1;
+  }
+  auto* op = if_in_cf_block ? pir_parser_->sub_blocks_ops[pir_op_idx_]
+                            : pir_parser_->global_blocks_ops[pir_op_idx_];
+  if (rank == 2 &&
+      IsRankUncertain(*pir_parser_, op, op->operand_source(0))) {
+    // A vector would give a matrix, a matrix a vector, and what follows goes by
+    // the rank Paddle declares for one of them.
+    Error() << "The input can be a vector or a matrix at run time: it comes "
+               "from squeeze() without axes on a dynamic shape. Pass the axes "
+               "to squeeze()."
+            << std::endl;
     return -1;
   }
   // Range and ScatterElements.
@@ -44,43 +57,10 @@ void DiagMapper::Opset11() {
   auto x_info = GetInput("x");
   auto x = x_info[0].name;
   auto out = GetOutput("out")[0];
-  auto is_dynamic = [](int64_t dim) { return dim < 0; };
-  if (x_info[0].Rank() < 2) {  // Paddle takes a 0-D value for one of length 1
+  if (x_info[0].Rank() == 1) {
     VectorToMatrix(x, out.name);
-  } else if (std::none_of(x_info[0].shape.begin(), x_info[0].shape.end(),
-                          is_dynamic)) {
-    MatrixToVector(x, out.name);
   } else {
-    // squeeze() without axes keeps the dynamic dimensions in the declared
-    // shape, so this can be a vector at run time.
-    auto shape = helper_->MakeNode("Shape", {x})->output(0);
-    auto rank = helper_->MakeNode("Size", {shape})->output(0);
-    auto is_vector = helper_->MakeNode("Less", {rank, Scalar(2)})->output(0);
-    auto branch = [&](bool vector) {
-      ONNX_NAMESPACE::GraphProto graph;
-      graph.set_name(vector ? "diag of a vector" : "diag of a matrix");
-      auto name = MapperHelper::Get()->GenName("diag.branch");
-      OnnxHelper nodes;
-      auto* outer = helper_;
-      helper_ = &nodes;
-      if (vector) {
-        VectorToMatrix(x, name);
-      } else {
-        MatrixToVector(x, name);
-      }
-      helper_ = outer;
-      for (auto& node : nodes.nodes) {
-        *graph.add_node() = *node;
-      }
-      auto* value = graph.add_output();
-      value->set_name(name);
-      value->mutable_type()->mutable_tensor_type()->set_elem_type(
-          GetOnnxDtype(out.dtype));
-      return graph;
-    };
-    auto node = helper_->MakeNode("If", {is_vector}, {out.name});
-    AddAttribute(node, "then_branch", branch(true));
-    AddAttribute(node, "else_branch", branch(false));
+    MatrixToVector(x, out.name);
   }
 }
 

@@ -14,9 +14,10 @@
 """diag: a vector to a matrix, a matrix to its diagonal."""
 
 import numpy as np
+import onnx
 import paddle
 import pytest
-from program_parity import check, dynamic, static
+from program_parity import check, convert, dynamic, static
 
 OPSETS = [11, 12, 13, 14, 15, 16]
 
@@ -84,17 +85,37 @@ def test_ccnet_mask(tmp_path):
     check(Mask(), [x], tmp_path, others=[[y]], atol=1e-6)
 
 
-@pytest.mark.parametrize("opset", OPSETS)
-@pytest.mark.parametrize("offset", [0, 2, -1])
-def test_rank_known_at_run_time_only(tmp_path, offset, opset):
-    """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
+@pytest.mark.parametrize("net", [
+    lambda x: paddle.diag(x.squeeze()),
+    lambda x: paddle.diag(x.squeeze()).sum(),
+    lambda x: paddle.diag(paddle.exp(x.squeeze())),
+])
+def test_rank_known_at_run_time_only_is_refused(tmp_path, capfd, net):
+    """A vector or a matrix: squeeze() keeps the dynamic dimensions declared."""
 
     class Net(paddle.nn.Layer):
         def forward(self, x):
-            return paddle.diag(x.squeeze(), offset, 7)
+            return net(x)
 
-    check(Net(), [values(3, 1)], tmp_path, opset=opset,
-          others=[[values(3, 4)], [values(1, 5)], [values(1, 1)]])
+    with pytest.raises(Exception):
+        convert(Net(), dynamic([values(3, 1)]), tmp_path)
+    out = capfd.readouterr()
+    assert "Pass the axes to squeeze()" in out.out + out.err
+
+
+@pytest.mark.parametrize("net,first,other", [
+    (lambda x: paddle.diag(x.squeeze(1)).sum(-1), (3, 1), (5, 1)),
+    (lambda x: paddle.diag(x.squeeze().reshape([-1, 3])) * 2, (3, 1), (3, 6)),
+    (lambda x: paddle.concat([paddle.diag(x)] * 2, -1), (3, 1), (3, 4)),
+])
+def test_rank_that_is_certain(tmp_path, net, first, other):
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return net(x)
+
+    path = check(Net(), [values(*first)], tmp_path, others=[[values(*other)]],
+                 atol=1e-5)
+    assert "If" not in [n.op_type for n in onnx.load(path).graph.node]
 
 
 @pytest.mark.parametrize("specs", [static, dynamic])
