@@ -95,3 +95,20 @@ def test_stops_a_loop(tmp_path):
 
     check(Net(), [np.array([1, 3])], tmp_path,
           others=[[np.array([5, 5, 5])], [np.array([-20, 0])]])
+
+
+@pytest.mark.parametrize("opset", OPSETS)
+def test_ranks_known_at_run_time_only(tmp_path, opset):
+    """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x, y):
+            return EqualAll()(x.squeeze(), y)
+
+    column = np.array([[1], [2], [3]])
+    for i, y in enumerate([np.array([1, 2, 3]), np.ones([3, 3], "int64")]):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        check(Net(), [column, y], folder, opset=opset,
+              others=[[np.ones([3, 1], "int64"), y], [y.reshape(-1, 3), y],
+                      [np.ones([1, 1], "int64"), y], [np.ones([3, 3], "int64"), y]])

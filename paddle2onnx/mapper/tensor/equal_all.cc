@@ -31,46 +31,44 @@ void EqualAllMapper::Opset11() {
   auto y_info = GetInput("y");
   auto out_info = GetOutput("out");
 
-  std::string equal;
-  if (x_info[0].Rank() != y_info[0].Rank()) {
-    equal = helper_->Constant({}, ONNX_NAMESPACE::TensorProto::BOOL,
-                              static_cast<int64_t>(0));
-  } else if (x_info[0].Rank() == 0) {
-    equal = helper_->MakeNode("Equal", {x_info[0].name, y_info[0].name})
-                ->output(0);
-  } else {
-    auto x_shape = helper_->MakeNode("Shape", {x_info[0].name})->output(0);
-    auto y_shape = helper_->MakeNode("Shape", {y_info[0].name})->output(0);
-    auto same_shape = helper_->MakeNode("Equal", {x_shape, y_shape})->output(0);
-
-    // Equal refuses two lengths that do not broadcast, so y is brought to the
-    // length of x: x's length of zeros is appended, then the rest is cut off.
-    // This changes nothing when the shapes are the same, and when they are not
-    // the answer is already false.
-    auto flat_x = helper_->Reshape(x_info[0].name, {-1});
-    auto flat_y = helper_->Reshape(y_info[0].name, {-1});
-    auto length = helper_->MakeNode("Shape", {flat_x})->output(0);
+  // Equal refuses two lengths that do not broadcast, and broadcasts those that
+  // do. So y is brought to the length of x: as many zeros are appended, then
+  // the rest is cut off. This changes nothing when the lengths are the same;
+  // when they are not, some other comparison below is already false.
+  auto same = [this](const std::string& x, std::string y, int32_t dtype) {
+    auto length = helper_->MakeNode("Shape", {x})->output(0);
     auto zeros = helper_->ConstOfShape(
         length, ONNX_NAMESPACE::TensorProto::INT64, static_cast<int64_t>(0));
-    zeros = helper_->AutoCast(zeros, P2ODataType::INT64, y_info[0].dtype);
-    auto padded_y = helper_->Concat({flat_y, zeros}, 0);
+    zeros = helper_->AutoCast(zeros, P2ODataType::INT64, dtype);
+    y = helper_->Concat({y, zeros}, 0);
     auto start = helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64,
                                    std::vector<int64_t>{0});
-    auto cut_y =
-        helper_->MakeNode("Slice", {padded_y, start, length})->output(0);
-    auto same_values = helper_->MakeNode("Equal", {flat_x, cut_y})->output(0);
+    y = helper_->MakeNode("Slice", {y, start, length})->output(0);
+    auto equal = helper_->MakeNode("Equal", {x, y})->output(0);
+    return helper_->AutoCast(equal, P2ODataType::BOOL, P2ODataType::INT32);
+  };
 
-    // The shape's comparison has at least one element, so the reduction never
-    // sees an empty tensor.
-    auto all = helper_->Concat(
-        {helper_->AutoCast(same_shape, P2ODataType::BOOL, P2ODataType::INT32),
-         helper_->AutoCast(same_values, P2ODataType::BOOL, P2ODataType::INT32)},
-        0);
-    auto reduce = helper_->MakeNode("ReduceMin", {all});
-    AddAttribute(reduce, "keepdims", static_cast<int64_t>(0));
-    equal = helper_->AutoCast(
-        reduce->output(0), P2ODataType::INT32, P2ODataType::BOOL);
-  }
+  // The ranks are compared at run time as well: the declared one is too high
+  // after a squeeze() without axes, which keeps every dynamic dimension.
+  auto x_shape = helper_->MakeNode("Shape", {x_info[0].name})->output(0);
+  auto y_shape = helper_->MakeNode("Shape", {y_info[0].name})->output(0);
+  auto x_rank = helper_->MakeNode("Shape", {x_shape})->output(0);
+  auto y_rank = helper_->MakeNode("Shape", {y_shape})->output(0);
+  auto same_rank = helper_->MakeNode("Equal", {x_rank, y_rank})->output(0);
+
+  // The rank's comparison has one element, so the reduction never sees an
+  // empty tensor.
+  auto all = helper_->Concat(
+      {helper_->AutoCast(same_rank, P2ODataType::BOOL, P2ODataType::INT32),
+       same(x_shape, y_shape, P2ODataType::INT64),
+       same(helper_->Reshape(x_info[0].name, {-1}),
+            helper_->Reshape(y_info[0].name, {-1}),
+            y_info[0].dtype)},
+      0);
+  auto reduce = helper_->MakeNode("ReduceMin", {all});
+  AddAttribute(reduce, "keepdims", static_cast<int64_t>(0));
+  auto equal = helper_->AutoCast(
+      reduce->output(0), P2ODataType::INT32, P2ODataType::BOOL);
 
   // Paddle's shape inference leaves this output's type at float32, although
   // the kernel returns a bool. Whatever reads it here goes by the declared
