@@ -33,13 +33,6 @@ int32_t Conv2dMapper::GetMinOpsetVersion(bool verbose) {
       return -1;
     }
   }
-  if (dilations_[0] != 1 || dilations_[1] != 1) {
-    if (padding_algorithm_ == "SAME") {
-      Error() << "While dilations != 1, cannot support padding = 'SAME'."
-              << std::endl;
-      return -1;
-    }
-  }
   return 7;
 }
 
@@ -66,7 +59,16 @@ void Conv2dMapper::Opset7() {
            : helper_->MakeNode("Conv",
                                {input, kernel_info[0].name},
                                {output_info[0].name});
-  AddAttribute(node, "dilations", dilations_);
+  // With padding "SAME" Paddle ignores the dilation: UpdatePaddingAndDilation
+  // (phi/kernels/cpu/conv_util.h), which both the shape inference and the
+  // kernels call, sets it back to 1 and pads for the undilated kernel. That
+  // padding is ONNX's SAME_UPPER. A dilated kernel here would be what the
+  // attributes say and not what the model was trained with.
+  std::vector<int64_t> dilations = dilations_;
+  if (padding_algorithm_ == "SAME") {
+    dilations.assign(dilations_.size(), 1);
+  }
+  AddAttribute(node, "dilations", dilations);
   std::vector<int64_t> kernel_shape = {kernel_info[0].shape[2],
                                        kernel_info[0].shape[3]};
   AddAttribute(node, "kernel_shape", kernel_shape);
