@@ -26,9 +26,10 @@
 //    -- PyTorch's rule, `if ((out - 1) * stride >= in + pad_begin) --out` --
 //    and returns one row or column fewer (66 grid configs: wrong shape).
 //  * A non-exclusive average divides by the window clipped to the *explicit*
-//    padding, not to the ceil_mode overflow beyond it. onnxruntime's
-//    count_include_pad=1 counts the overflow too (41 configs: silently wrong
-//    values, the converted model runs).
+//    padding, not to the ceil_mode overflow beyond it. The clip on the far side
+//    is the input plus the *leading* padding, whatever the trailing one is.
+//    onnxruntime's count_include_pad=1 counts the overflow too (41 configs:
+//    silently wrong values, the converted model runs).
 //  * Padding as large as the kernel is legal in Paddle; ONNX requires
 //    pads < kernel_shape. The mapper's pre-pad workaround padded with 0, which
 //    onnxruntime then fuses back into the pool's pads and refuses at load --
@@ -37,14 +38,15 @@
 // What Paddle returns for a window holding no input was measured too. Max:
 // -FLT_MAX, its initial value. Average: Paddle divides the (zero) sum by the
 // product of per-axis counts it never clamps -- exclusive
-// min(start+k, in) - max(start, 0), non-exclusive min(start+k, in+pad) -
-// start -- so a window in the leading padding is 0/0 = NaN, and one that the
+// min(start+k, in) - max(start, 0), non-exclusive min(start+k, in+pad_begin)
+// - start -- so a window in the leading padding is 0/0 = NaN, and one that the
 // ceil_mode overflow places past the input is 0/(negative) = -0. The exact
 // emission below reproduces each of these.
 //
 // The exact form needs every spatial extent to be known at conversion time;
 // callers keep their previous emission for dynamic shapes.
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -81,6 +83,11 @@ inline int64_t OrtOutSize(const Axis& a, bool ceil_mode) {
   return out;
 }
 
+// Where the last window ends, counted from the first input element.
+inline int64_t LastEnd(const Axis& a, bool ceil_mode) {
+  return (PaddleOutSize(a, ceil_mode) - 1) * a.s - a.pad_begin + a.k;
+}
+
 // Does the plain MaxPool/AveragePool emission disagree with Paddle here?
 // Only true for configurations the grid showed the plain emission gets wrong,
 // so every model that converts correctly today keeps its graph byte for byte.
@@ -94,14 +101,102 @@ inline bool NeedsExact(const std::vector<Axis>& axes, bool ceil_mode,
     if (ceil_mode && PaddleOutSize(a, true) != OrtOutSize(a, true)) {
       return true;
     }
-    if (ceil_mode && is_avg && !exclusive) {
-      int64_t out = PaddleOutSize(a, true);
-      int64_t last_end = (out - 1) * a.s - a.pad_begin + a.k;
-      // onnxruntime counts the ceil_mode overflow into the divisor.
-      if (last_end > a.in + a.pad_end) return true;
+    // onnxruntime divides by the whole kernel, overflow included.
+    if (is_avg && !exclusive && LastEnd(a, ceil_mode) > a.in + a.pad_begin) {
+      return true;
     }
   }
   return false;
+}
+
+// The same divisor question for an extent that is not known at conversion time:
+// can the ceil_mode overflow be counted in a non-exclusive average? Only with a
+// stride above 1, since the ceil and floor formulas agree for a stride of 1.
+inline bool MayCountCeilOverflow(const std::vector<Axis>& axes, bool ceil_mode,
+                                 bool is_avg, bool exclusive) {
+  if (!ceil_mode || !is_avg || exclusive) return false;
+  bool dynamic = false, overflow = false;
+  for (const auto& a : axes) {
+    if (a.in <= 0) {
+      dynamic = true;
+      overflow = overflow || a.s > 1;
+    } else {
+      overflow = overflow || LastEnd(a, true) > a.in + a.pad_begin;
+    }
+  }
+  return dynamic && overflow;
+}
+
+// Why a non-exclusive average over an extent unknown at conversion time cannot
+// be emitted exactly, or "" when it can.
+inline std::string RefuseDynamicAverage(const std::vector<Axis>& axes,
+                                        bool ceil_mode, bool exclusive) {
+  bool dynamic = false, uneven = false, past = false;
+  for (const auto& a : axes) {
+    if (a.in <= 0) {
+      dynamic = true;
+      uneven = uneven || (ceil_mode && a.s > 1 ? a.pad_begin != a.pad_end
+                                               : a.pad_end > a.pad_begin);
+      past = past || (ceil_mode && a.s > a.k);
+    } else {
+      int64_t end = LastEnd(a, ceil_mode);
+      uneven = uneven || (a.pad_begin != a.pad_end &&
+                          end > a.in + std::min(a.pad_begin, a.pad_end));
+      past = past || end - a.k >= a.in + a.pad_end;
+    }
+  }
+  if (exclusive || !dynamic) return "";
+  // Paddle clips the divisor at the leading padding on both sides.
+  if (uneven) return "the padding differs between the two sides";
+  // Paddle keeps a window that starts past the input, onnxruntime drops it.
+  if (past) return "ceil_mode is set and the stride is above the kernel";
+  return "";
+}
+
+// Paddle's non-exclusive average under ceil_mode, for any extent. With the
+// explicit padding made part of the input, Paddle's divisor -- the window
+// clipped to that padding -- is what count_include_pad=0 divides by.
+// RefuseDynamicAverage names the cases where that does not hold.
+inline std::string EmitCeilAverage(OnnxHelper* helper, const std::string& x,
+                                   const std::vector<Axis>& axes) {
+  const size_t nd = axes.size();
+  // One more leading axis than the input has: onnxruntime's PadFusion folds a
+  // Pad that feeds an AveragePool into it with count_include_pad=1, and with
+  // ceil_mode that divides by the overflow again. A Squeeze in between keeps
+  // the two apart.
+  const size_t rank = nd + 3;
+  std::vector<int64_t> pads(2 * rank, 0), kernel, strides;
+  bool padded = false;
+  for (size_t d = 0; d < nd; ++d) {
+    pads[3 + d] = axes[d].pad_begin;
+    pads[rank + 3 + d] = axes[d].pad_end;
+    padded = padded || axes[d].pad_begin > 0 || axes[d].pad_end > 0;
+    kernel.push_back(axes[d].k);
+    strides.push_back(axes[d].s);
+  }
+  std::string input = x;
+  if (padded) {
+    input = helper->Unsqueeze(input, {0});
+    if (helper->GetOpsetVersion() >= 11) {
+      std::string pads_node =
+          helper->Constant(ONNX_NAMESPACE::TensorProto::INT64, pads);
+      input = helper->MakeNode("Pad", {input, pads_node})->output(0);
+    } else {
+      auto pad = helper->MakeNode("Pad", {input});
+      AddAttribute(pad, "mode", std::string("constant"));
+      AddAttribute(pad, "pads", pads);
+      AddAttribute(pad, "value", 0.0f);
+      input = pad->output(0);
+    }
+    input = helper->Squeeze(input, {0});
+  }
+  auto pool = helper->MakeNode("AveragePool", {input});
+  AddAttribute(pool, "kernel_shape", kernel);
+  AddAttribute(pool, "strides", strides);
+  AddAttribute(pool, "pads", std::vector<int64_t>(2 * nd, 0));
+  AddAttribute(pool, "ceil_mode", static_cast<int64_t>(1));
+  AddAttribute(pool, "count_include_pad", static_cast<int64_t>(0));
+  return pool->output(0);
 }
 
 // Paddle's per-axis divisor for window i, unclamped exactly as Paddle leaves
@@ -110,7 +205,7 @@ inline int64_t WindowCount(const Axis& a, int64_t i, bool exclusive) {
   int64_t start = i * a.s - a.pad_begin;
   int64_t end = start + a.k;
   if (exclusive) return std::min(end, a.in) - std::max(start, int64_t(0));
-  return std::min(end, a.in + a.pad_end) - start;
+  return std::min(end, a.in + a.pad_begin) - start;
 }
 
 // Input elements window i actually covers on this axis.

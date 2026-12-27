@@ -132,15 +132,21 @@ void Pool3dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
         {input_shape[2], k_size_[0], strides_[0], pads_[0], pads_[3]},
         {input_shape[3], k_size_[1], strides_[1], pads_[1], pads_[4]},
         {input_shape[4], k_size_[2], strides_[2], pads_[2], pads_[5]}};
-    if (pool_exact::NeedsExact(axes, ceil_mode_, !is_max, paddle_exclusive)) {
+    const bool ceil_average = pool_exact::MayCountCeilOverflow(
+        axes, ceil_mode_, !is_max, paddle_exclusive);
+    if (ceil_average ||
+        pool_exact::NeedsExact(axes, ceil_mode_, !is_max, paddle_exclusive)) {
       std::string x = input_info[0].name;
       bool needs_cast = kNoNeedCastTypesOpSet7.find(input_info[0].dtype) ==
                         kNoNeedCastTypesOpSet7.end();
       if (needs_cast) {
         x = helper_->AutoCast(x, input_info[0].dtype, P2ODataType::FP32);
       }
-      std::string y = pool_exact::EmitExactPool(
-          helper_, x, axes, ceil_mode_, is_max, paddle_exclusive);
+      std::string y =
+          ceil_average
+              ? pool_exact::EmitCeilAverage(helper_, x, axes)
+              : pool_exact::EmitExactPool(
+                    helper_, x, axes, ceil_mode_, is_max, paddle_exclusive);
       if (!y.empty()) {
         if (needs_cast) {
           helper_->AutoCast(y, output_info[0].name, P2ODataType::FP32,
@@ -236,6 +242,29 @@ int32_t Pool3dMapper::GetMinOpsetVersion(bool verbose) {
   }
   auto input_info = GetInput("X");
   auto output_info = GetOutput("Out");
+
+  if (!global_pooling_ && !adaptive_ && pooling_type_ == "avg" &&
+      padding_algorithm_ != "SAME" && padding_algorithm_ != "VALID") {
+    // Paddle's order: one value per axis, or a begin and an end for each.
+    const bool per_side = pads_.size() == 6;
+    std::vector<pool_exact::Axis> axes;
+    for (size_t i = 0; i < k_size_.size(); ++i) {
+      axes.push_back({input_info[0].shape[i + 2],
+                      k_size_[i],
+                      strides_[i],
+                      pads_[per_side ? 2 * i : i],
+                      pads_[per_side ? 2 * i + 1 : i]});
+    }
+    // exclusive_ holds ONNX's count_include_pad.
+    auto reason =
+        pool_exact::RefuseDynamicAverage(axes, ceil_mode_, !exclusive_);
+    if (!reason.empty()) {
+      Error() << "An average pool with exclusive=False on a dynamic size is "
+                 "not supported when "
+              << reason << "." << std::endl;
+      return -1;
+    }
+  }
 
   if (global_pooling_ ||
       (k_size_[0] == 1 && k_size_[1] == 1 && k_size_[2] == 1)) {
