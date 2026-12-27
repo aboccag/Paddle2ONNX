@@ -115,6 +115,15 @@ def test_loop_counter(tmp_path):
     lambda x: (x.squeeze() + 1) * 2,
     lambda x: (x.squeeze() + x.squeeze()) * 2,
     lambda x: paddle.full_like(x.squeeze(), 3),
+    lambda x: x.squeeze().exp() * 2,
+    lambda x: x.squeeze().abs().clip(0, 5) + 1,
+    lambda x: paddle.nn.functional.sigmoid(x.squeeze()) * 2,
+    lambda x: paddle.maximum(x.squeeze(), x.squeeze()) * 2,
+    lambda x: paddle.where(x.squeeze() > 0, x.squeeze(), x.squeeze()) * 2,
+    lambda x: paddle.full_like(x.squeeze().abs(), 3),
+    lambda x: paddle.stack([x.squeeze() * 2, x.squeeze() * 3]),
+    lambda x: paddle.equal_all(x.squeeze().exp() * 2,
+                               (x.exp() * 2).squeeze()).astype("int64"),
 ])
 def test_scalar_at_run_time_only(tmp_path, net):
     """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
@@ -125,7 +134,7 @@ def test_scalar_at_run_time_only(tmp_path, net):
 
     one = np.ones([1, 1], "float32")
     check(Net(), [one], tmp_path, others=[[np.ones([2, 3], "float32")],
-                                          [np.ones([4, 1], "float32")]])
+                                          [np.ones([4, 1], "float32")]], atol=1e-6)
 
 
 @pytest.mark.parametrize("opset", [11, 13, 14])
@@ -142,3 +151,30 @@ def test_squeeze_without_axes_declares_no_wrong_shape(tmp_path, opset):
     graph = onnx.shape_inference.infer_shapes(onnx.load(path)).graph
     squeeze, = [n for n in graph.node if n.op_type == "Squeeze"]
     assert len(squeeze.input) == 1
+
+
+def test_scalar_in_a_loop_or_a_branch(tmp_path):
+    class Net(paddle.nn.Layer):
+        def forward(self, x, n):
+            y = x.squeeze().exp()
+            i = paddle.zeros([], "int64")
+            while i < n:
+                y = y * 2
+                i = i + 1
+            return y * 3
+
+    one, n = np.ones([1, 1], "float32"), np.array(2)
+    check(Net(), [one, n], tmp_path, others=[[np.ones([2, 3], "float32"), n]],
+          atol=1e-4)
+
+
+def test_known_ranks_keep_the_constant_as_it_is(tmp_path):
+    """All dimensions dynamic, and no squeeze() without axes before."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return x.exp() * 2 + x.unsqueeze(0).squeeze(0) * 3
+
+    path = check(Net(), [np.ones([2, 3], "float32")], tmp_path, atol=1e-6)
+    ops = [n.op_type for n in onnx.load(path).graph.node]
+    assert ops.count("Squeeze") == 1
