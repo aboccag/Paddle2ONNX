@@ -170,6 +170,24 @@ void Pool3dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
     }
   }
 
+  if (is_max || paddle_exclusive) {
+    std::vector<pool_exact::Axis> plain;
+    for (size_t i = 0; i < k_size_.size(); ++i) {
+      const bool same = padding_algorithm_ == "SAME";
+      plain.push_back({input_shape[i + 2],
+                       k_size_[i],
+                       strides_[i],
+                       same ? 0 : pads_[i],
+                       same ? 0 : pads_[i + k_size_.size()]});
+    }
+    if (pool_exact::MayDropLastWindow(plain, ceil_mode_)) {
+      Warn() << "ceil_mode is set and the size is dynamic: where Paddle's last "
+                "window starts past the input, onnxruntime drops it, so at "
+                "some sizes the output is one row or column short."
+             << std::endl;
+    }
+  }
+
   int64_t max_ksize = *std::max_element(std::begin(k_size_), std::end(k_size_));
   int64_t max_pads = *std::max_element(std::begin(pads_), std::end(pads_));
   auto input_x = input_info[0].name;

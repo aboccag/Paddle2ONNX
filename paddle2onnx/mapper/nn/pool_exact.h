@@ -153,6 +153,22 @@ inline std::string RefuseDynamicAverage(const std::vector<Axis>& axes,
   return "";
 }
 
+// Whether Paddle can keep a last window that onnxruntime drops, on an extent
+// unknown at conversion time: the output is then one row or column short.
+inline bool MayDropLastWindow(const std::vector<Axis>& axes, bool ceil_mode) {
+  bool dynamic = false, drops = false;
+  for (const auto& a : axes) {
+    if (a.in <= 0) {
+      dynamic = true;
+      // At worst ceil_mode moves the last window s - 1 elements further.
+      drops = drops || a.pad_end + a.s - 1 >= a.k;
+    } else {
+      drops = drops || PaddleOutSize(a, true) != OrtOutSize(a, true);
+    }
+  }
+  return ceil_mode && dynamic && drops;
+}
+
 // SAME padding. Paddle pads (ceil(in / s) - 1) * s + k - in in all, the odd one
 // at the end, and nothing when that is negative.
 inline int64_t SameTotal(int64_t in, int64_t k, int64_t s) {

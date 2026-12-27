@@ -53,6 +53,8 @@ bool Pool2dMapper::IsMaskUsed() const {
 
 // Both count the indices row by row, but Paddle within one H x W plane and
 // ONNX over the whole N x C x H x W tensor: the remainder by H * W is Paddle's.
+// One difference is left: a window that holds nothing but -inf has the index -1
+// in Paddle, and that of one of its elements here.
 void Pool2dMapper::MaxPoolWithMask() {
   auto x_info = GetInput("X");
   auto out_info = GetOutput("Out");
@@ -285,6 +287,24 @@ void Pool2dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
         }
         return;
       }
+    }
+  }
+
+  if (is_max || paddle_exclusive) {
+    std::vector<pool_exact::Axis> plain;
+    for (size_t i = 0; i < k_size_.size(); ++i) {
+      const bool same = padding_algorithm_ == "SAME";
+      plain.push_back({input_shape[i + 2],
+                       k_size_[i],
+                       strides_[i],
+                       same ? 0 : pads_[i],
+                       same ? 0 : pads_[i + k_size_.size()]});
+    }
+    if (pool_exact::MayDropLastWindow(plain, ceil_mode_)) {
+      Warn() << "ceil_mode is set and the size is dynamic: where Paddle's last "
+                "window starts past the input, onnxruntime drops it, so at "
+                "some sizes the output is one row or column short."
+             << std::endl;
     }
   }
 

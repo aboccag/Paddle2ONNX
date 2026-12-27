@@ -189,3 +189,32 @@ def test_same_padding_dynamic_3d(tmp_path, capfd):
     with pytest.raises(Exception):
         convert(Pool(3, 2, 1, "SAME", exclusive=False),
                 spec(-1, 3, -1, -1, -1), tmp_path)
+
+
+@pytest.mark.parametrize("pool", ["avg_pool", "max_pool"])
+@pytest.mark.parametrize("rank", [2, 3])
+@pytest.mark.parametrize(
+    "kernel,stride,pad,short",
+    [(2, 2, 1, True), (3, 3, 1, True), (2, 3, 0, True), (2, 3, 1, True),
+     (2, 2, 0, False), (3, 2, 1, False), (3, 2, 0, False), (3, 1, 1, False)])
+def test_warning_of_a_lost_window(tmp_path, capfd, pool, rank, kernel, stride,
+                                  pad, short):
+    """It is given exactly when the output is short at one of the sizes."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return getattr(paddle.nn.functional, f"{pool}{rank}d")(
+                x, kernel, stride, pad, ceil_mode=True)
+
+    path = convert(Net(), spec(-1, 3, *[-1] * rank), tmp_path)
+    out = capfd.readouterr()
+    warned = [line for line in (out.out + out.err).splitlines()
+              if "one row or column short" in line]
+    assert all(f"pool{rank}d" in line for line in warned)
+    differs = False
+    for n in range(5, 12):
+        x = np.random.RandomState(0).rand(1, 3, *[n] * rank).astype("float32")
+        want = Net()(paddle.to_tensor(x)).numpy()
+        differs = differs or run_onnx(path, [x])[0].shape != want.shape
+    assert differs == short
+    assert bool(warned) == short
