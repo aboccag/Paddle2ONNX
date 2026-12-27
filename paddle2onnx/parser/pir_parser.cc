@@ -1011,9 +1011,11 @@ bool PaddlePirParser::IsConstantTensor(int64_t op_id,
   // todo(wangmingkai02): need to check
   pir::Operation* op =
       if_in_sub_block ? sub_blocks_ops[op_id] : global_blocks_ops[op_id];
-  return op->operand(input_idx).source().defining_op()->num_operands() == 0 ||
-         op->operand(input_idx).source().defining_op()->name() ==
-             "pd_op.assign_value_";
+  // A block argument, in a while body, has no defining operation.
+  auto defining_op = op->operand(input_idx).source().defining_op();
+  return defining_op != nullptr &&
+         (defining_op->num_operands() == 0 ||
+          defining_op->name() == "pd_op.assign_value_");
 }
 
 void PaddlePirParser::SetTensorArrayName(int64_t op_id,
