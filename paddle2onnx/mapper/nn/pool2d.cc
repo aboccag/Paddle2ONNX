@@ -230,6 +230,7 @@ void Pool2dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
       pads_[i] = copy[index[i]];
     }
   }
+  const std::vector<int64_t> paddle_k_size = k_size_;
   if (input_shape[2] > 0 && input_shape[2] + pads_[0] + pads_[2] < k_size_[0]) {
     k_size_[0] = input_shape[2] + pads_[0] + pads_[2];
   }
@@ -243,17 +244,27 @@ void Pool2dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
   // exclusive_ holds ONNX's count_include_pad (inverted at parse); Paddle's
   // own attribute is its negation.
   const bool paddle_exclusive = !exclusive_;
-  if (padding_algorithm_ != "SAME" && padding_algorithm_ != "VALID") {
+  std::vector<pool_exact::Axis> axes;
+  bool exact = false;
+  if (padding_algorithm_ == "SAME") {
+    axes = pool_exact::ExactSameAxes(
+        {input_shape.begin() + 2, input_shape.end()}, paddle_k_size, strides_,
+        k_size_ != paddle_k_size, ceil_mode_, !is_max && !paddle_exclusive);
+    exact = !axes.empty();
+  } else if (padding_algorithm_ != "VALID") {
     // Where ONNX's pool attributes cannot say what Paddle computes, and the
     // extents are static, emit it exactly -- see pool_exact.h. Configurations
     // the plain emission already gets right never take this path.
-    std::vector<pool_exact::Axis> axes = {
+    axes = {
         {input_shape[2], k_size_[0], strides_[0], pads_[0], pads_[2]},
         {input_shape[3], k_size_[1], strides_[1], pads_[1], pads_[3]}};
+    exact =
+        pool_exact::NeedsExact(axes, ceil_mode_, !is_max, paddle_exclusive);
+  }
+  if (!axes.empty()) {
     const bool ceil_average = pool_exact::MayCountCeilOverflow(
         axes, ceil_mode_, !is_max, paddle_exclusive);
-    if (ceil_average ||
-        pool_exact::NeedsExact(axes, ceil_mode_, !is_max, paddle_exclusive)) {
+    if (ceil_average || exact) {
       std::string x = input_info[0].name;
       bool needs_cast = kNoNeedCastTypesOpSet7.find(input_info[0].dtype) ==
                         kNoNeedCastTypesOpSet7.end();
@@ -417,6 +428,22 @@ int32_t Pool2dMapper::GetMinOpsetVersion(bool verbose) {
     return 10;
   }
 
+  if (!global_pooling_ && !adaptive_ && pooling_type_ == "avg" &&
+      padding_algorithm_ == "SAME" && exclusive_) {
+    std::vector<pool_exact::Axis> axes;
+    for (size_t i = 0; i < k_size_.size(); ++i) {
+      axes.push_back(
+          {input_info[0].shape[i + 2], k_size_[i], strides_[i], 0, 0});
+    }
+    if (pool_exact::RefuseDynamicSameAverage(axes, ceil_mode_)) {
+      Error() << "An average pool with exclusive=False and SAME padding is not "
+                 "supported on a dynamic size with this kernel and stride: at "
+                 "some sizes the padding differs between the two sides, or a "
+                 "window is lost."
+              << std::endl;
+      return -1;
+    }
+  }
   if (!global_pooling_ && !adaptive_ && pooling_type_ == "avg" &&
       padding_algorithm_ != "SAME" && padding_algorithm_ != "VALID") {
     // Paddle's order: one value per axis, or a begin and an end for each.

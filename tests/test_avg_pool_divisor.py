@@ -21,7 +21,7 @@ it clips at the input plus the *leading* padding, whatever the trailing one is.
 import numpy as np
 import paddle
 import pytest
-from program_parity import check, convert
+from program_parity import check, convert, run_onnx
 
 # The last window is partial on some of these and whole on others.
 SIZES = [(8, 8), (9, 9), (9, 12), (7, 10), (11, 8), (12, 15)]
@@ -136,3 +136,56 @@ def test_refusals(tmp_path, capfd, rank, stride, pad, ceil_mode, reason):
                      exclusive=False), spec(-1, 3, *[-1] * rank), tmp_path)
     out = capfd.readouterr()
     assert reason in out.out + out.err
+
+
+SAME = [(k, s) for k in range(1, 6) for s in range(1, 5)]
+
+
+def is_same_right(kernel, stride, ceil_mode):
+    """Whether auto_pad says what Paddle does, at every size."""
+    totals = [kernel - stride + rest for rest in range(stride)]
+    return all(t % 2 == 0 if t >= 0 else t == -1 and not ceil_mode for t in totals)
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize("ceil_mode", [False, True])
+@pytest.mark.parametrize("kernel,stride", SAME)
+def test_same_padding_static(tmp_path, kernel, stride, ceil_mode, exclusive):
+    for size in [(9, 8), (7, 10), (3, 4)]:
+        folder = tmp_path / str(size[0])
+        folder.mkdir()
+        x = np.random.RandomState(0).rand(2, 3, *size).astype("float32") + 1
+        check(Pool(2, kernel, stride, "SAME", ceil_mode=ceil_mode,
+                   exclusive=exclusive), [x], folder, spec(*x.shape), atol=EXACT_FORM)
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize("kernel,stride", [(2, 1), (3, 2), (1, 3), (3, 1)])
+def test_same_padding_static_3d(tmp_path, kernel, stride, exclusive):
+    x = np.random.RandomState(0).rand(1, 2, 7, 8, 9).astype("float32") + 1
+    check(Pool(3, kernel, stride, "SAME", exclusive=exclusive), [x], tmp_path,
+          spec(*x.shape), atol=EXACT_FORM)
+
+
+@pytest.mark.parametrize("ceil_mode", [False, True])
+@pytest.mark.parametrize("kernel,stride", SAME)
+def test_same_padding_dynamic(tmp_path, capfd, kernel, stride, ceil_mode):
+    """Converted where it is right at every size, refused elsewhere."""
+    net = Pool(2, kernel, stride, "SAME", ceil_mode=ceil_mode, exclusive=False)
+    first, *others = images()
+    if is_same_right(kernel, stride, ceil_mode):
+        check(net, first, tmp_path, spec(-1, 3, -1, -1), others=others, atol=1e-6)
+        return
+    with pytest.raises(Exception):
+        convert(net, spec(-1, 3, -1, -1), tmp_path)
+    out = capfd.readouterr()
+    assert "exclusive=False and SAME padding is not supported" in out.out + out.err
+
+
+def test_same_padding_dynamic_3d(tmp_path, capfd):
+    first, *others = images(depth=(7,))
+    check(Pool(3, 3, 1, "SAME", exclusive=False), first, tmp_path,
+          spec(-1, 3, -1, -1, -1), others=others, atol=1e-6)
+    with pytest.raises(Exception):
+        convert(Pool(3, 2, 1, "SAME", exclusive=False),
+                spec(-1, 3, -1, -1, -1), tmp_path)
