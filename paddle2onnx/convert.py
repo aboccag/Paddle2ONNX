@@ -185,6 +185,35 @@ def _replace_files(moves, backup_dir):
         raise
 
 
+def _save(save_file, write):
+    """write(path) a file, then put it in the place of save_file.
+
+    What is at save_file stays until the new file is complete.
+    """
+    target = os.path.realpath(save_file)
+    folder = None
+    if not os.path.exists(target) or (
+        os.path.isfile(target) and os.access(target, os.W_OK)
+    ):
+        try:
+            folder = tempfile.mkdtemp(
+                prefix=".paddle2onnx_", dir=os.path.dirname(target)
+            )
+        except PermissionError:  # a writable file in a directory that is not
+            pass
+    if folder is None:
+        write(save_file)
+        return
+    try:
+        path = os.path.join(folder, os.path.basename(save_file))
+        write(path)
+        if os.path.exists(target):
+            shutil.copymode(target, path)
+        os.replace(path, target)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def get_tmp_dir_and_file(model_filename, suffix=""):
     global PADDLE2ONNX_EXPORT_TEMP_DIR
     if PADDLE2ONNX_EXPORT_TEMP_DIR is None:
@@ -465,6 +494,11 @@ def export(
         )
 
     if save_file is not None:
+
+        def write_model(path):
+            with open(path, "wb") as f:
+                f.write(onnx_model_str)
+
         # if optimize_tool == "onnxsim":
         #     try:
         #         logging.info(
@@ -516,13 +550,12 @@ def export(
                 ]
                 optimized_model = onnxoptimizer.optimize(onnx_model, passes)
                 onnx.checker.check_model(optimized_model, full_check=True)
-                onnx.save(optimized_model, save_file)
+                _save(save_file, lambda path: onnx.save(optimized_model, path))
             except Exception as error:
                 logging.warning(
                     f"Fail to optimize onnx model with error: {error}. Skip onnxoptimizer."
                 )
-                with open(save_file, "wb") as f:
-                    f.write(onnx_model_str)
+                _save(save_file, write_model)
         elif optimize_tool == "polygraphy":
             try:
                 logging.info(
@@ -565,16 +598,14 @@ def export(
                     raise ValueError(
                         "The ranks of outputs in the original and folded model are inconsistent."
                     )
-                onnx.save(folded_model, save_file)
+                _save(save_file, lambda path: onnx.save(folded_model, path))
             except Exception as error:
                 logging.warning(
                     f"Fail to fold onnx model with error: {error}. Skip folding."
                 )
-                with open(save_file, "wb") as f:
-                    f.write(onnx_model_str)
+                _save(save_file, write_model)
         else:
-            with open(save_file, "wb") as f:
-                f.write(onnx_model_str)
+            _save(save_file, write_model)
         # The model that was here kept its weights in a file this one does not use.
         if stale_data and not (
             has_external_data and data_name == os.path.basename(stale_data)

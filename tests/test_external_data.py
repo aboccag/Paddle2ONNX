@@ -259,3 +259,48 @@ def test_a_target_that_cannot_be_written(tmp_path, source, over_the_limit):
         source(out / "a.onnx", 1)
     assert (out / "a.onnx.data").read_bytes() == data
     assert sorted(os.listdir(out)) == ["a.onnx", "a.onnx.data"]
+
+
+@pytest.mark.parametrize("optimize_tool", ["None", "polygraphy", "onnxoptimizer"])
+@pytest.mark.parametrize("external_before", [False, True])
+def test_a_failed_write_of_a_small_model(tmp_path, source, monkeypatch,
+                                         external_before, optimize_tool):
+    out = tmp_path / "out"
+    with monkeypatch.context() as patch:
+        if external_before:
+            patch.setenv("P2O_TEST_EXTERNAL_DATA_THRESHOLD", "1000")
+        source(out / "a.onnx", 0)
+    source(out / "b.onnx", 1)
+    os.remove(out / "b.onnx")
+    files = {f: (out / f).read_bytes() for f in os.listdir(out)}
+
+    def full_disk(path, *args, **kwargs):
+        with open(path, "wb") as f:
+            f.write(b"half")
+        raise OSError("disk full")
+
+    real = open
+    def flaky(path, mode="r", *args, **kwargs):
+        if "w" in mode and str(path).endswith(".onnx"):
+            full_disk(path)
+        return real(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(paddle2onnx.convert, "open", flaky, raising=False)
+    monkeypatch.setattr(onnx, "save", lambda model, path: full_disk(path))
+    for name in ("a.onnx", "b.onnx"):
+        with pytest.raises(OSError, match="disk full"):
+            source(out / name, 1, optimize_tool=optimize_tool)
+    assert {f: (out / f).read_bytes() for f in os.listdir(out)} == files
+    monkeypatch.undo()
+    assert is_net(out / "a.onnx", 0)
+
+
+def test_a_small_model_keeps_the_link_and_the_mode(tmp_path, source):
+    out = tmp_path / "out"
+    source(out / "real.onnx", 0)
+    os.chmod(out / "real.onnx", 0o600)
+    (out / "a.onnx").symlink_to("real.onnx")
+    source(out / "a.onnx", 1)
+    assert (out / "a.onnx").is_symlink()
+    assert (out / "real.onnx").stat().st_mode & 0o777 == 0o600
+    assert is_net(out / "real.onnx", 1)
