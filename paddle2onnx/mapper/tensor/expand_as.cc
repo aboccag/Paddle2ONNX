@@ -14,6 +14,7 @@
 
 #include "paddle2onnx/mapper/tensor/expand_as.h"
 
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -22,10 +23,23 @@ namespace paddle2onnx {
 REGISTER_MAPPER(expand_as_v2, ExpandAsMapper)
 REGISTER_PIR_MAPPER(expand_as, ExpandAsMapper)
 
+bool ExpandAsMapper::IsTargetShapeDynamic() const {
+  return in_pir_mode &&
+         std::any_of(target_shape_.begin(),
+                     target_shape_.end(),
+                     [](int64_t dim) { return dim < 0; });
+}
+
 int32_t ExpandAsMapper::GetMinOpsetVersion(bool verbose) {
   if (target_shape_.size() == 0 && !HasInput("target_tensor")) {
     Error() << "Attribute `target_shape` or input tensor `target_tensor` is "
                "not exist"
+            << std::endl;
+    return -1;
+  }
+  if (IsTargetShapeDynamic() && !HasInput("y")) {
+    Error() << "The target shape has a dynamic dimension, and there is no "
+               "target tensor to read it from."
             << std::endl;
     return -1;
   }
@@ -41,6 +55,10 @@ void ExpandAsMapper::Opset8() {
   if (HasInput("target_tensor")) {
     auto info = GetInput("target_tensor");
     target_shape = helper_->MakeNode("Shape", {info[0].name})->output(0);
+  } else if (IsTargetShapeDynamic()) {
+    // target_shape is y's shape as it was known when the program was saved.
+    target_shape =
+        helper_->MakeNode("Shape", {GetInput("y")[0].name})->output(0);
   } else {
     target_shape =
         helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64, target_shape_);

@@ -41,6 +41,7 @@ class ExpandAsMapper : public Mapper {
   void Opset8() override;
 
  private:
+  bool IsTargetShapeDynamic() const;
   std::vector<int64_t> target_shape_;
 };
 
