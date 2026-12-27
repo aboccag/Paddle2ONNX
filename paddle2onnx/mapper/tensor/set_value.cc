@@ -103,6 +103,12 @@ void SetValueMapper::Opset17() {
   auto input_tensor = input_info[0].name;
   std::string value = "";
   int64_t value_rank = input_info[0].Rank();
+  bool value_is_dynamic = false;
+  auto is_dynamic = [](const TensorInfo &info) {
+    return std::any_of(info.shape.begin(), info.shape.end(), [](int64_t dim) {
+      return dim < 0;
+    });
+  };
 
   // Reuse op_type and is_set_value_with_tensor from earlier in function
   if (in_pir_mode && is_set_value_with_tensor) {
@@ -110,19 +116,23 @@ void SetValueMapper::Opset17() {
     auto value_info = GetInput(1);
     value = value_info[0].name;
     value_rank = value_info[0].Rank();
+    value_is_dynamic = is_dynamic(value_info[0]);
   } else if (HasInput("ValueTensor")) {
     auto value_info = GetInput("ValueTensor");
     value = value_info[0].name;
     value_rank = value_info[0].Rank();
+    value_is_dynamic = is_dynamic(value_info[0]);
   } else if (HasInput("values")) {
     auto value_info = GetInput("values");
     value = value_info[0].name;
     value_rank = value_info[0].Rank();
+    value_is_dynamic = is_dynamic(value_info[0]);
   } else if (HasInput("value")) {
     // PIR mode: set_value_with_tensor_ uses "value" as input name
     auto value_info = GetInput("value");
     value = value_info[0].name;
     value_rank = value_info[0].Rank();
+    value_is_dynamic = is_dynamic(value_info[0]);
   } else {
     value_rank = shape_.size();
     int in_dtype = input_info[0].dtype;
@@ -493,11 +503,32 @@ void SetValueMapper::Opset17() {
             ->output(0);
 
     auto sliced_shape = helper_->MakeNode("Shape", {sliced_data})->output(0);
-    if (decrease_axes_.size() > 0 && value_rank != input_info[0].Rank()) {
-      value = helper_->Unsqueeze(value, decrease_axes_);
+    std::string expand_value;
+    if (decrease_axes_.size() == 1 && value_rank == input_info[0].Rank() &&
+        value_rank > 1 && value_is_dynamic) {
+      // x[:, j] = value. A value of x's own rank cannot be meant here: its
+      // declared rank is too high, as after a squeeze() of dynamic dimensions,
+      // which Paddle's shape inference leaves in place. So nothing below goes
+      // by that rank.
+      std::vector<int64_t> kept_axes;
+      for (int64_t i = 0; i < value_rank; ++i) {
+        if (i != decrease_axes_[0]) kept_axes.push_back(i);
+      }
+      auto kept = helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64,
+                                    kept_axes);
+      auto kept_shape =
+          helper_->MakeNode("Gather", {sliced_shape, kept})->output(0);
+      auto expanded =
+          helper_->MakeNode("Expand", {value, kept_shape})->output(0);
+      expand_value =
+          helper_->MakeNode("Reshape", {expanded, sliced_shape})->output(0);
+    } else {
+      if (decrease_axes_.size() > 0 && value_rank != input_info[0].Rank()) {
+        value = helper_->Unsqueeze(value, decrease_axes_);
+      }
+      expand_value =
+          helper_->MakeNode("Expand", {value, sliced_shape})->output(0);
     }
-    auto expand_value =
-        helper_->MakeNode("Expand", {value, sliced_shape})->output(0);
 
     // Range 的输入要求时Scalar，当axes_ > 1时就不满足了
     auto indices = helper_
