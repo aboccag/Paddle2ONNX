@@ -16,6 +16,8 @@
 #include <google/protobuf/message.h>
 #include <onnx/checker.h>
 #include <array>
+#include <climits>
+#include <cstdlib>
 #include "onnxoptimizer/optimize.h"
 #include "paddle/fluid/pir/dialect/operator/ir/control_flow_op.h"
 #include "paddle/phi/core/enforce.h"
@@ -956,6 +958,14 @@ void ModelExporter::ProcessGraphDumplicateNames(
   /********************* Rename *********************/
 }
 
+// The size past which the weights leave the graph. The environment variable is
+// for tests: it lowers the limit, so that a small model takes this path.
+static size_t ExternalDataThreshold() {
+  const char* value = std::getenv("P2O_TEST_EXTERNAL_DATA_THRESHOLD");
+  const int64_t threshold = value ? std::atoll(value) : 0;
+  return threshold > 0 && threshold < INT_MAX ? threshold : INT_MAX;
+}
+
 void ModelExporter::SaveExternalData(::ONNX_NAMESPACE::GraphProto* graph,
                                      const std::string& external_file_path,
                                      bool* save_external) {
@@ -1092,10 +1102,11 @@ std::string ModelExporter::Run(const PaddlePirParser& pir_parser,
   }
   // Protobuf cannot serialise 2 GiB or more, so past that the weights go to a
   // file beside the graph. The checker has run by now: it saw them in place.
-  if (onnx_model_.ByteSizeLong() > INT_MAX) {
+  if (onnx_model_.ByteSizeLong() > ExternalDataThreshold()) {
     Assert(!external_file.empty(),
            "The ONNX model is bigger than 2 GiB, the limit of protobuf, and "
-           "external_file, the file to save its weights to, is not set.");
+           "there is no file to save its weights to: external_file is not set, "
+           "or the directory of save_file is not writable.");
     SaveExternalData(
         onnx_model_.mutable_graph(), external_file, save_external);
   }

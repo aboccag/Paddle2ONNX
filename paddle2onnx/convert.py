@@ -103,15 +103,86 @@ def _external_data_name(save_file, external_file):
 
     The graph refers to it by name, relative to its own directory.
     """
+    graph_name = os.path.basename(save_file)
     if not external_file:
-        return os.path.basename(save_file) + ".data"
-    data_dir, name = os.path.split(os.path.abspath(external_file))
-    if data_dir != os.path.dirname(os.path.abspath(save_file)):
+        return graph_name + ".data"
+    data_dir, name = os.path.split(external_file)
+    # A bare name is beside the graph, whatever the working directory.
+    if data_dir and os.path.realpath(data_dir) != os.path.realpath(
+        os.path.dirname(os.path.abspath(save_file))
+    ):
         raise ValueError(
             f"external_file ({external_file}) must be in the directory of "
             f"save_file ({save_file})."
         )
+    if not name or name == graph_name:
+        raise ValueError(
+            f"external_file ({external_file}) must name a file other than "
+            f"save_file ({save_file})."
+        )
     return name
+
+
+def _references(graph, name):
+    """Whether the graph keeps a tensor in the external file `name`."""
+    import onnx
+
+    tensors = list(graph.initializer)
+    for node in graph.node:
+        for attr in node.attribute:
+            tensors.append(attr.t)
+            tensors.extend(attr.tensors)
+            if any(_references(g, name) for g in [attr.g, *attr.graphs]):
+                return True
+    return any(
+        t.data_location == onnx.TensorProto.EXTERNAL
+        and any(e.key == "location" and e.value == name for e in t.external_data)
+        for t in tensors
+    )
+
+
+def _stale_external_data(save_file):
+    """The default external data file of the model now at save_file, if any.
+
+    Only a file under that name and in use by that model: any other one may
+    belong to something else.
+    """
+    path = os.path.abspath(save_file) + ".data"
+    if not os.path.isfile(path) or not os.path.isfile(save_file):
+        return None
+    try:
+        import onnx
+
+        model = onnx.load(save_file, load_external_data=False)
+        return path if _references(model.graph, os.path.basename(path)) else None
+    except Exception:  # not a model that can be read: leave the file alone
+        return None
+
+
+def _replace_files(moves, backup_dir):
+    """Move each (source, target); on a failure, put the old targets back.
+
+    The old files leave first, the graph being the last of `moves`: at no point
+    is an old graph beside new weights.
+    """
+    saved, placed = [], []
+    try:
+        for i, (_, target) in reversed(list(enumerate(moves))):
+            if os.path.lexists(target):
+                if os.path.isdir(target) or not os.access(target, os.W_OK):
+                    raise PermissionError(f"Cannot overwrite {target}.")
+                backup = os.path.join(backup_dir, f"old_{i}")
+                os.replace(target, backup)
+                saved.append((backup, target))
+        for source, target in moves:
+            os.replace(source, target)
+            placed.append(target)
+    except BaseException:
+        for target in placed:
+            os.remove(target)
+        for backup, target in reversed(saved):
+            os.replace(backup, target)
+        raise
 
 
 def get_tmp_dir_and_file(model_filename, suffix=""):
@@ -242,11 +313,16 @@ def export(
     # conversion does not overwrite the data of the model it was to replace.
     staging_dir = None
     has_external_data = False
+    stale_data = None
     if save_file is not None:
         save_dir = os.path.dirname(os.path.abspath(save_file))
         data_name = _external_data_name(save_file, external_file)
-        staging_dir = tempfile.mkdtemp(prefix=".paddle2onnx_", dir=save_dir)
-        external_file = os.path.join(staging_dir, data_name)
+        stale_data = _stale_external_data(save_file)
+        try:
+            staging_dir = tempfile.mkdtemp(prefix=".paddle2onnx_", dir=save_dir)
+            external_file = os.path.join(staging_dir, data_name)
+        except OSError:  # only a model over the limit needs it
+            external_file = ""
 
     try:
         if model_filename.endswith(".pdmodel"):
@@ -344,8 +420,19 @@ def export(
             )
         if onnx_model_str and staging_dir and os.path.exists(external_file):
             has_external_data = True
-            os.replace(external_file, os.path.join(save_dir, data_name))
+            graph_file = os.path.join(staging_dir, "graph")
+            with open(graph_file, "wb") as f:
+                f.write(onnx_model_str)
+            _replace_files(
+                [
+                    (external_file, os.path.join(save_dir, data_name)),
+                    (graph_file, os.path.abspath(save_file)),
+                ],
+                staging_dir,
+            )
     except Exception as error:
+        if has_external_data:  # converted, but not written
+            raise
         logging.error(f"Failed to convert PaddlePaddle model: {error}.")
         logging.error(traceback.print_exc())
         raise
@@ -408,8 +495,6 @@ def export(
                     f"the weights are saved in {data_name}, which must stay "
                     "beside the ONNX file."
                 )
-            with open(save_file, "wb") as f:
-                f.write(onnx_model_str)
         elif optimize_tool == "onnxoptimizer":
             try:
                 logging.info(
@@ -490,6 +575,11 @@ def export(
         else:
             with open(save_file, "wb") as f:
                 f.write(onnx_model_str)
+        # The model that was here kept its weights in a file this one does not use.
+        if stale_data and not (
+            has_external_data and data_name == os.path.basename(stale_data)
+        ):
+            os.remove(stale_data)
         logging.info("ONNX model saved in {}.".format(save_file))
     else:
         return onnx_model_str

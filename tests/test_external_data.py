@@ -95,7 +95,167 @@ def test_under_the_limit(tmp_path):
     assert files == ["model.json", "model.onnx", "model.pdiparams"]
 
 
-def test_external_file_must_be_beside_the_graph(tmp_path):
-    with pytest.raises(ValueError, match="must be in the directory"):
-        convert(Net(1, 5, 1000), SPEC, tmp_path,
-                external_file=str(tmp_path / "elsewhere" / "weights"))
+class Small(paddle.nn.Layer):
+    """Weights of several types, one below the size that leaves the graph."""
+
+    def __init__(self, seed=0):
+        super().__init__()
+        rng = np.random.RandomState(seed)
+        for name, shape, dtype in (("a", [40, 30], "float32"), ("b", [30, 7], "float32"),
+                                   ("c", [40, 7], "float64"), ("d", [7], "float32")):
+            self.register_buffer(name, paddle.to_tensor(rng.rand(*shape).astype(dtype)))
+
+    def forward(self, x):
+        y = paddle.matmul(paddle.gather(self.a, x), self.b) + self.d
+        return y.astype("float64") + paddle.gather(self.c, x)
+
+
+X = np.array([0, 39, 7])
+
+
+@pytest.fixture
+def over_the_limit(monkeypatch):
+    monkeypatch.setenv("P2O_TEST_EXTERNAL_DATA_THRESHOLD", "1000")
+
+
+@pytest.fixture
+def source(tmp_path):
+    """convert(save_file, seed, ...) of a net saved once per seed."""
+    folder = tmp_path / "source"
+    folder.mkdir()
+    (tmp_path / "out").mkdir()
+
+    def export(save_file, seed=0, **options):
+        base = str(folder / f"net{seed}")
+        if not os.path.exists(base + ".json"):
+            net = Small(seed)
+            net.eval()
+            paddle.jit.save(net, base, input_spec=SPEC)
+        options.setdefault("optimize_tool", "None")
+        paddle2onnx.export(base + ".json", base + ".pdiparams", str(save_file),
+                           opset_version=14, **options)
+
+    return export
+
+
+def is_net(path, seed):
+    want = Small(seed)(paddle.to_tensor(X)).numpy()
+    return np.allclose(run_onnx(str(path), [X])[0], want, rtol=1e-6)
+
+
+@pytest.mark.parametrize("optimize_tool", ["None", "polygraphy", "onnxoptimizer"])
+def test_writer(tmp_path, source, over_the_limit, optimize_tool):
+    out = tmp_path / "out"
+    source(out / "a.onnx", optimize_tool=optimize_tool)
+    assert sorted(os.listdir(out)) == ["a.onnx", "a.onnx.data"]
+    tensors = external(str(out / "a.onnx"))
+    assert len(tensors) == 3
+    assert {t["location"] for t in tensors.values()} == {"a.onnx.data"}
+    assert all(int(t["offset"]) % 64 == 0 for t in tensors.values())
+    onnx.checker.check_model(str(out / "a.onnx"), full_check=True)
+    assert is_net(out / "a.onnx", 0)
+
+
+def test_threshold_only_lowers_the_limit(tmp_path, source, monkeypatch):
+    for value in ("0", "-5", "text", "99999999999999"):
+        monkeypatch.setenv("P2O_TEST_EXTERNAL_DATA_THRESHOLD", value)
+        source(tmp_path / "out" / "a.onnx")
+        assert os.listdir(tmp_path / "out") == ["a.onnx"]
+
+
+@pytest.mark.parametrize("limit", ["1000", "0"])
+def test_external_file_names(tmp_path, source, monkeypatch, limit):
+    """A bare name and a symlinked directory, from another working directory."""
+    monkeypatch.setenv("P2O_TEST_EXTERNAL_DATA_THRESHOLD", limit)
+    out, link = tmp_path / "out", tmp_path / "link"
+    link.symlink_to(out)
+    monkeypatch.chdir(tmp_path)
+    for name in ("w.bin", str(out / "w.bin"), str(link / "w.bin"), "out/w.bin",
+                 "./link/w.bin"):
+        for folder in (out, link):
+            source(folder / "a.onnx", external_file=name)
+            assert is_net(out / "a.onnx", 0)
+            files = ["a.onnx", "w.bin"] if limit == "1000" else ["a.onnx"]
+            assert sorted(os.listdir(out)) == files
+            for file in files:
+                os.remove(out / file)
+
+
+@pytest.mark.parametrize("name,reason", [
+    ("elsewhere/w.bin", "must be in the directory"),
+    ("/w.bin", "must be in the directory"),
+    ("../w.bin", "must be in the directory"),
+    ("a.onnx", "other than"),
+    ("out/a.onnx", "other than"),
+])
+def test_external_file_refused(tmp_path, source, monkeypatch, name, reason):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match=reason):
+        source(tmp_path / "out" / "a.onnx", external_file=name)
+    assert os.listdir(tmp_path / "out") == []
+
+
+def test_stale_data_is_removed(tmp_path, source, monkeypatch):
+    out = tmp_path / "out"
+    limit = "P2O_TEST_EXTERNAL_DATA_THRESHOLD"
+    monkeypatch.setenv(limit, "1000")
+    source(out / "a.onnx")
+    source(out / "b.onnx")
+    source(out / "a.onnx", external_file="w.bin")
+    assert sorted(os.listdir(out)) == ["a.onnx", "b.onnx", "b.onnx.data", "w.bin"]
+    source(out / "a.onnx")
+    monkeypatch.delenv(limit)
+    source(out / "a.onnx", 1)
+    # w.bin has a name of its own: it can be another model's.
+    assert sorted(os.listdir(out)) == ["a.onnx", "b.onnx", "b.onnx.data", "w.bin"]
+    assert is_net(out / "a.onnx", 1) and is_net(out / "b.onnx", 0)
+
+
+def test_data_of_something_else_is_kept(tmp_path, source):
+    out = tmp_path / "out"
+    (out / "a.onnx.data").write_text("mine")
+    source(out / "a.onnx")  # there was no model
+    source(out / "a.onnx")  # there is one, which does not use it
+    (out / "a.onnx").write_text("not a model")
+    source(out / "a.onnx")
+    assert (out / "a.onnx.data").read_text() == "mine"
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("failing", range(4))
+def test_a_failed_write_leaves_the_old_model(tmp_path, source, over_the_limit,
+                                             monkeypatch, before, failing):
+    out = tmp_path / "out"
+    if before:
+        source(out / "a.onnx", 0)
+    files = sorted(os.listdir(out))
+    replace, calls = os.replace, []
+
+    def flaky(a, b):
+        calls.append(b)
+        if len(calls) == failing + 1:
+            raise OSError("disk trouble")
+        replace(a, b)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    if not before and failing > 1:
+        source(out / "a.onnx", 1)  # two files to place, none to put aside
+        assert len(calls) == 2
+        return
+    with pytest.raises(OSError, match="disk trouble"):
+        source(out / "a.onnx", 1)
+    monkeypatch.undo()
+    assert sorted(os.listdir(out)) == files
+    assert not before or is_net(out / "a.onnx", 0)
+
+
+def test_a_target_that_cannot_be_written(tmp_path, source, over_the_limit):
+    out = tmp_path / "out"
+    source(out / "a.onnx", 0)
+    data = (out / "a.onnx.data").read_bytes()
+    os.remove(out / "a.onnx")
+    (out / "a.onnx").mkdir()
+    with pytest.raises(PermissionError):
+        source(out / "a.onnx", 1)
+    assert (out / "a.onnx.data").read_bytes() == data
+    assert sorted(os.listdir(out)) == ["a.onnx", "a.onnx.data"]
