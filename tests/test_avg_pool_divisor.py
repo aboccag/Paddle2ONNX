@@ -218,3 +218,48 @@ def test_warning_of_a_lost_window(tmp_path, capfd, pool, rank, kernel, stride,
         differs = differs or run_onnx(path, [x])[0].shape != want.shape
     assert differs == short
     assert bool(warned) == short
+
+
+class SamePool(paddle.nn.Layer):
+    def __init__(self, pool, *args, **options):
+        super().__init__()
+        self.pool, self.args, self.options = pool, args, options
+
+    def forward(self, x):
+        pool = getattr(paddle.nn.functional, self.pool)
+        return pool(x, *self.args, "SAME", **self.options)
+
+
+@pytest.mark.parametrize("ceil_mode", [False, True])
+@pytest.mark.parametrize("kernel,stride", SAME)
+@pytest.mark.parametrize("pool", ["max_pool2d", "max_pool3d"])
+def test_same_max_pool_static(tmp_path, pool, kernel, stride, ceil_mode):
+    depth = [6] if pool == "max_pool3d" else []
+    for size in [(9, 8), (7, 10), (3, 4)]:
+        folder = tmp_path / str(size[0])
+        folder.mkdir()
+        x = np.random.RandomState(0).rand(2, 3, *depth, *size).astype("float32") - 2
+        check(SamePool(pool, kernel, stride, ceil_mode=ceil_mode), [x], folder,
+              spec(*x.shape))
+
+
+@pytest.mark.parametrize("kernel,stride", [(3, 1), (5, 2), (3, 2), (2, 1)])
+@pytest.mark.parametrize("height", [1, 2, 3, 4])
+@pytest.mark.parametrize("pool,options", [
+    ("max_pool2d", {}), ("avg_pool2d", {"exclusive": True}),
+    ("max_pool3d", {}), ("avg_pool3d", {"exclusive": True}),
+    ("avg_pool2d", {"exclusive": False})])
+def test_same_padding_of_a_side_smaller_than_the_kernel(
+        tmp_path, capfd, pool, options, height, kernel, stride):
+    """That side is fixed, the others are not."""
+    sides = 2 if pool.endswith("3d") else 1
+    feeds = [[np.random.RandomState(n).rand(2, 3, height, *[n] * sides)
+              .astype("float32") - 2] for n in range(5, 10)]
+    net = SamePool(pool, kernel, stride, **options)
+    specs = spec(-1, 3, height, *[-1] * sides)
+    totals = [kernel - stride + r for r in {-height % stride, *range(stride)}]
+    if options.get("exclusive") is False and any(t % 2 for t in totals):
+        with pytest.raises(Exception):
+            convert(net, specs, tmp_path)
+        return
+    check(net, feeds[0], tmp_path, specs, others=feeds[1:], atol=1e-6)

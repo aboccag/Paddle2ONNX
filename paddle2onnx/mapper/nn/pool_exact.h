@@ -185,13 +185,12 @@ inline bool IsSamePlain(int64_t total, bool ceil_mode, bool count_pads) {
 }
 
 // SAME as explicit padding where auto_pad does not say it, on known extents.
-// Empty otherwise. `clamped`: the mapper has lowered the kernel to the input.
+// Empty otherwise.
 inline std::vector<Axis> ExactSameAxes(const std::vector<int64_t>& in,
                                        const std::vector<int64_t>& k,
                                        const std::vector<int64_t>& s,
-                                       bool clamped, bool ceil_mode,
-                                       bool count_pads) {
-  bool plain = !clamped;
+                                       bool ceil_mode, bool count_pads) {
+  bool plain = true;
   std::vector<Axis> axes;
   for (size_t d = 0; d < k.size(); ++d) {
     if (in[d] <= 0) return {};
@@ -210,8 +209,8 @@ inline bool RefuseDynamicSameAverage(const std::vector<Axis>& axes,
   bool dynamic = false, plain = true;
   for (const auto& a : axes) {
     if (a.in > 0) {
-      plain = plain && a.in >= a.k &&
-              IsSamePlain(SameTotal(a.in, a.k, a.s), ceil_mode, true);
+      plain =
+          plain && IsSamePlain(SameTotal(a.in, a.k, a.s), ceil_mode, true);
       continue;
     }
     dynamic = true;

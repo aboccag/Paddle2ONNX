@@ -232,12 +232,17 @@ void Pool2dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
       pads_[i] = copy[index[i]];
     }
   }
-  const std::vector<int64_t> paddle_k_size = k_size_;
-  if (input_shape[2] > 0 && input_shape[2] + pads_[0] + pads_[2] < k_size_[0]) {
-    k_size_[0] = input_shape[2] + pads_[0] + pads_[2];
-  }
-  if (input_shape[3] > 0 && input_shape[3] + pads_[1] + pads_[3] < k_size_[1]) {
-    k_size_[1] = input_shape[3] + pads_[1] + pads_[3];
+  // auto_pad works the padding out from the kernel and the input, whichever is
+  // larger: a kernel lowered to the input would be padded differently.
+  if (padding_algorithm_ != "SAME") {
+    if (input_shape[2] > 0 &&
+        input_shape[2] + pads_[0] + pads_[2] < k_size_[0]) {
+      k_size_[0] = input_shape[2] + pads_[0] + pads_[2];
+    }
+    if (input_shape[3] > 0 &&
+        input_shape[3] + pads_[1] + pads_[3] < k_size_[1]) {
+      k_size_[1] = input_shape[3] + pads_[1] + pads_[3];
+    }
   }
 
   const bool is_max =
@@ -250,8 +255,8 @@ void Pool2dMapper::NoAdaptivePool(const std::vector<TensorInfo>& input_info,
   bool exact = false;
   if (padding_algorithm_ == "SAME") {
     axes = pool_exact::ExactSameAxes(
-        {input_shape.begin() + 2, input_shape.end()}, paddle_k_size, strides_,
-        k_size_ != paddle_k_size, ceil_mode_, !is_max && !paddle_exclusive);
+        {input_shape.begin() + 2, input_shape.end()}, k_size_, strides_,
+        ceil_mode_, !is_max && !paddle_exclusive);
     exact = !axes.empty();
   } else if (padding_algorithm_ != "VALID") {
     // Where ONNX's pool attributes cannot say what Paddle computes, and the
