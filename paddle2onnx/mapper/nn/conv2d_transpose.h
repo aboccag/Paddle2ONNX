@@ -87,6 +87,14 @@ class Conv2dTransposeMapper : public Mapper {
   void Opset7() override;
 
  private:
+  // Whether output_size picks one of several sizes the input could give.
+  bool HasOutputSize();
+  // The values of the output_size input, empty when it is not a constant.
+  std::vector<int64_t> ConstantOutputSize();
+  // The rows and columns output_size adds at the end, empty when they depend
+  // on a dynamic size.
+  std::vector<int64_t> ExtraOutput();
+
   std::vector<int64_t> dilations_;
   std::vector<int64_t> strides_;
   std::vector<int64_t> paddings_;

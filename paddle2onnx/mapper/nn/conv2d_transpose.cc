@@ -23,6 +23,42 @@ REGISTER_PIR_MAPPER(conv2d_transpose, Conv2dTransposeMapper)
 REGISTER_MAPPER(depthwise_conv2d_transpose, Conv2dTransposeMapper)
 REGISTER_PIR_MAPPER(depthwise_conv2d_transpose, Conv2dTransposeMapper)
 
+std::vector<int64_t> Conv2dTransposeMapper::ConstantOutputSize() {
+  std::vector<int64_t> size;
+  if (IsConstantInput("output_size")) {
+    TryGetInputValue("output_size", &size);
+  }
+  return size;
+}
+
+bool Conv2dTransposeMapper::HasOutputSize() {
+  if (!in_pir_mode || !HasInput("output_size") ||
+      (strides_[0] == 1 && strides_[1] == 1)) {
+    return false;
+  }
+  // An output_size that was not given is an empty constant.
+  return !IsConstantInput("output_size") || !ConstantOutputSize().empty();
+}
+
+std::vector<int64_t> Conv2dTransposeMapper::ExtraOutput() {
+  auto size = ConstantOutputSize();
+  auto input_shape = GetInput("Input")[0].shape;
+  auto kernel_shape = GetInput("Filter")[0].shape;
+  if (size.empty() || input_shape[2] <= 0 || input_shape[3] <= 0) {
+    return {};
+  }
+  std::vector<int64_t> extra;
+  for (int i = 0; i < 2; ++i) {
+    int64_t pads = padding_algorithm_ == "VALID"
+                       ? 0
+                       : paddings_[i] + paddings_[i + 2];
+    int64_t smallest = (input_shape[i + 2] - 1) * strides_[i] - pads +
+                       dilations_[i] * (kernel_shape[i + 2] - 1) + 1;
+    extra.push_back(size[i % size.size()] - smallest);
+  }
+  return extra;
+}
+
 int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
   // NHWC is not supported
   if (data_format_ == "NHWC") {
@@ -30,6 +66,28 @@ int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
                "conv2d_transpose/depthwise_conv2d_transpose."
             << std::endl;
     return -1;
+  }
+  if (HasOutputSize()) {
+    for (auto& dim : ConstantOutputSize()) {
+      if (dim <= 0) {
+        Error() << "output_size is " << dim
+                << ": it was computed from a dynamic dimension while the "
+                   "program was saved. Pass output_size explicitly (from "
+                   "paddle.shape)."
+                << std::endl;
+        return -1;
+      }
+    }
+    if (padding_algorithm_ == "SAME") {
+      Error() << "output_size together with SAME padding is not supported."
+              << std::endl;
+      return -1;
+    }
+    if (ExtraOutput().empty()) {
+      Logger(verbose, 10) << "While output_size depends on a dynamic size, "
+                          << RequireOpset(10) << std::endl;
+      return 10;
+    }
   }
   return 7;
 }
@@ -58,10 +116,38 @@ void Conv2dTransposeMapper::Opset7() {
   } else {
     AddAttribute(node, "pads", paddings_);
   }
-  if (output_padding_.size() > 0) {
+  // A stride s gives s output sizes the same input size, and output_size picks
+  // one. The rows Paddle then adds are those the end padding cuts off, as with
+  // ONNX's output_padding. When their number is not known, compute them all and
+  // keep output_size of them.
+  std::string output = node->output(0);
+  if (HasOutputSize()) {
+    auto extra = ExtraOutput();
+    if (extra.empty()) {
+      AddAttribute(node,
+                   "output_padding",
+                   std::vector<int64_t>{strides_[0] - 1, strides_[1] - 1});
+      auto size = ConstantOutputSize();
+      std::string ends;
+      if (size.empty()) {
+        ends = helper_->ConcatIndices(GetInput("output_size"));
+      } else {
+        size.resize(2, size[0]);
+        ends = helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64, size);
+      }
+      auto starts = helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64,
+                                      std::vector<int64_t>{0, 0});
+      auto axes = helper_->Constant(ONNX_NAMESPACE::TensorProto::INT64,
+                                    std::vector<int64_t>{2, 3});
+      output =
+          helper_->MakeNode("Slice", {output, starts, ends, axes})->output(0);
+    } else if (extra[0] != 0 || extra[1] != 0) {
+      AddAttribute(node, "output_padding", extra);
+    }
+  } else if (output_padding_.size() > 0) {
     AddAttribute(node, "output_padding", output_padding_);
   }
-  helper_->AutoCast(node->output(0),
+  helper_->AutoCast(output,
                     output_info[0].name,
                     P2ODataType::FP32,
                     output_info[0].dtype);
