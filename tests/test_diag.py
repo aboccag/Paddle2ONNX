@@ -82,3 +82,24 @@ def test_ccnet_mask(tmp_path):
     x = np.random.RandomState(0).randn(2, 3, 5, 4).astype("float32")
     y = np.random.RandomState(1).randn(1, 3, 8, 2).astype("float32")
     check(Mask(), [x], tmp_path, others=[[y]], atol=1e-6)
+
+
+@pytest.mark.parametrize("opset", OPSETS)
+@pytest.mark.parametrize("offset", [0, 2, -1])
+def test_rank_known_at_run_time_only(tmp_path, offset, opset):
+    """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return paddle.diag(x.squeeze(), offset, 7)
+
+    check(Net(), [values(3, 1)], tmp_path, opset=opset,
+          others=[[values(3, 4)], [values(1, 5)], [values(1, 1)]])
+
+
+@pytest.mark.parametrize("specs", [static, dynamic])
+@pytest.mark.parametrize("offset", [0, 2, -1])
+@pytest.mark.parametrize("opset", [11, 13, 14])
+def test_empty_vector(tmp_path, offset, specs, opset):
+    x = [values(0)]
+    check(Diag(offset, 7), x, tmp_path, specs=specs(x), opset=opset)

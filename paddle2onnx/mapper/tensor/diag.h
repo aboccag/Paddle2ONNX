@@ -34,13 +34,12 @@ class DiagMapper : public Mapper {
   int32_t GetMinOpsetVersion(bool verbose) override;
   void Opset11() override;
 
-
  private:
   std::string Scalar(int64_t value);
   // [0, count) as int64, count a 0-D tensor.
   std::string Iota(const std::string& count);
-  void VectorToMatrix(const std::string& x);
-  void MatrixToVector(const std::string& x);
+  void VectorToMatrix(const std::string& x, const std::string& out);
+  void MatrixToVector(const std::string& x, const std::string& out);
 
   int64_t offset_ = 0;
   float padding_value_ = 0;
