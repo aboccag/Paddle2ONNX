@@ -31,8 +31,8 @@ void ScaleMapper::Opset7() {
         scale_info[0].name, scale_info[0].dtype, P2ODataType::FP32);
     // Paddle holds the factor in a tensor of shape [1], which would make a 0-D
     // input 1-D: a loop counter then changes rank inside its loop.
-    if (input_info[0].Rank() == 0 && scale_info[0].Rank() == 1 && in_pir_mode &&
-        IsScalarRankSeen(*pir_parser_, pir_op_idx_, if_in_cf_block)) {
+    if (scale_info[0].Rank() == 1 && in_pir_mode &&
+        NeedsScalarResult(*pir_parser_, pir_op_idx_, if_in_cf_block)) {
       scale = helper_->Squeeze(scale, {0});
     }
     return scale;

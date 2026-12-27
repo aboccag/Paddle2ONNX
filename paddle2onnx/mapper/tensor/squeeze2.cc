@@ -14,6 +14,8 @@
 
 #include "paddle2onnx/mapper/tensor/squeeze2.h"
 
+#include "paddle2onnx/mapper/tensor/scalar_rank.h"
+
 namespace paddle2onnx {
 REGISTER_MAPPER(squeeze2, Squeeze2Mapper)
 REGISTER_PIR_MAPPER(squeeze, Squeeze2Mapper)
@@ -52,6 +54,15 @@ void Squeeze2Mapper::Opset7() {
   } else {
     bool with_axis = in_pir_mode ? HasInput("axis") : IsAttrVar("axes");
     if (helper_->GetOpsetVersion() >= 13 && with_axis) {
+      if (in_pir_mode &&
+          IsEmptyIntArray(OperandSource(*pir_parser_, pir_op_idx_,
+                                        if_in_cf_block, 1))) {
+        // ONNX infers that an empty list squeezes nothing, onnxruntime squeezes
+        // every 1, and then folds the wrong rank into the graph. No list at all
+        // is every 1 for both.
+        helper_->Squeeze(input_info[0].name, output_info[0].name, {});
+        return;
+      }
       auto axes_info = in_pir_mode ? GetInput("axis") : GetAttrVar("axes");
 
       // Check if we can get the axes values statically

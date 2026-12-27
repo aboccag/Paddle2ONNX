@@ -14,6 +14,7 @@
 """A 0-D tensor stays 0-D through the ops that carry a constant of shape [1]."""
 
 import numpy as np
+import onnx
 import paddle
 import pytest
 from program_parity import check
@@ -107,3 +108,37 @@ def test_loop_counter(tmp_path):
 
     check(Net(), [np.array([1, 3])], tmp_path,
           others=[[np.array([5, 5, 5])], [np.array([-20, 0])]])
+
+
+@pytest.mark.parametrize("net", [
+    lambda x: x.squeeze() * 2,
+    lambda x: (x.squeeze() + 1) * 2,
+    lambda x: (x.squeeze() + x.squeeze()) * 2,
+    lambda x: paddle.full_like(x.squeeze(), 3),
+])
+def test_scalar_at_run_time_only(tmp_path, net):
+    """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return net(x)
+
+    one = np.ones([1, 1], "float32")
+    check(Net(), [one], tmp_path, others=[[np.ones([2, 3], "float32")],
+                                          [np.ones([4, 1], "float32")]])
+
+
+@pytest.mark.parametrize("opset", [11, 13, 14])
+def test_squeeze_without_axes_declares_no_wrong_shape(tmp_path, opset):
+    """An empty list of axes means "none" to ONNX and "every 1" to onnxruntime."""
+
+    class Net(paddle.nn.Layer):
+        def forward(self, x):
+            return x.squeeze()
+
+    one = np.ones([1, 1], "float32")
+    path = check(Net(), [one], tmp_path, opset=opset,
+                 others=[[np.ones([2, 3], "float32")], [np.ones([1, 3], "float32")]])
+    graph = onnx.shape_inference.infer_shapes(onnx.load(path)).graph
+    squeeze, = [n for n in graph.node if n.op_type == "Squeeze"]
+    assert len(squeeze.input) == 1
