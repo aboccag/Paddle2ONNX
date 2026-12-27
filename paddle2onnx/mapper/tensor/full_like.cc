@@ -13,6 +13,8 @@
 // limitations under the License.
 #include "paddle2onnx/mapper/tensor/full_like.h"
 
+#include "paddle2onnx/mapper/tensor/scalar_rank.h"
+
 namespace paddle2onnx {
 
 REGISTER_PIR_MAPPER(full_like, FullLikeMapper)
@@ -23,8 +25,14 @@ void FullLikeMapper::Opset8() {
   auto output_info = GetOutput("Out");
 
   auto shape_node = helper_->MakeNode("Shape", {input_info[0].name});
+  // The value is a tensor of shape [1], and Expand never lowers a rank.
+  auto value = value_info[0].name;
+  if (input_info[0].Rank() == 0 && value_info[0].Rank() == 1 && in_pir_mode &&
+      IsScalarRankSeen(*pir_parser_, pir_op_idx_, if_in_cf_block)) {
+    value = helper_->Squeeze(value, {0});
+  }
   auto expand_node =
-      helper_->MakeNode("Expand", {value_info[0].name, shape_node->output(0)});
+      helper_->MakeNode("Expand", {value, shape_node->output(0)});
   helper_->AutoCast(expand_node->output(0),
                     output_info[0].name,
                     value_info[0].dtype,
