@@ -124,6 +124,11 @@ def test_loop_counter(tmp_path):
     lambda x: paddle.stack([x.squeeze() * 2, x.squeeze() * 3]),
     lambda x: paddle.equal_all(x.squeeze().exp() * 2,
                                (x.exp() * 2).squeeze()).astype("int64"),
+    lambda x: x.exp().reshape(paddle.shape(x.squeeze())) * 2,
+    lambda x: paddle.full_like(x.reshape(paddle.shape(x.squeeze())), 3),
+    lambda x: paddle.equal_all(
+        x.exp().reshape(paddle.shape(x.squeeze())) * 2,
+        (x.exp() * 2).squeeze()).astype("int64"),
 ])
 def test_scalar_at_run_time_only(tmp_path, net):
     """squeeze() keeps the dynamic dimensions in the shape Paddle declares."""
@@ -151,6 +156,54 @@ def test_squeeze_without_axes_declares_no_wrong_shape(tmp_path, opset):
     graph = onnx.shape_inference.infer_shapes(onnx.load(path)).graph
     squeeze, = [n for n in graph.node if n.op_type == "Squeeze"]
     assert len(squeeze.input) == 1
+
+
+class LoopResult(paddle.nn.Layer):
+    def forward(self, x, n):
+        y = x.squeeze().exp()
+        i = paddle.zeros([], "int64")
+        while i < n:
+            y = y + y
+            i = i + 1
+        return y * 3
+
+
+class LoopArgument(paddle.nn.Layer):
+    def forward(self, x, n):
+        y = x.squeeze().exp()
+        i = paddle.zeros([], "int64")
+        while i < n:
+            y = y * 2
+            i = i + 1
+        return y
+
+
+class BranchResult(paddle.nn.Layer):
+    def forward(self, x, n):
+        if n > 1:
+            y = x.squeeze().exp()
+        else:
+            y = x.squeeze().abs()
+        return y * 3
+
+
+class BranchCapture(paddle.nn.Layer):
+    def forward(self, x, n):
+        y = x.squeeze().exp()
+        if n > 1:
+            y = y * 2
+        else:
+            y = y * 3
+        return y
+
+
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("net", [LoopResult, LoopArgument, BranchResult,
+                                 BranchCapture])
+def test_scalar_through_a_block(tmp_path, net, n):
+    one, n = np.ones([1, 1], "float32"), np.array(n)
+    check(net(), [one, n], tmp_path, others=[[np.ones([2, 3], "float32"), n]],
+          atol=1e-4)
 
 
 def test_scalar_in_a_loop_or_a_branch(tmp_path):

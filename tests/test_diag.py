@@ -89,6 +89,7 @@ def test_ccnet_mask(tmp_path):
     lambda x: paddle.diag(x.squeeze()),
     lambda x: paddle.diag(x.squeeze()).sum(),
     lambda x: paddle.diag(paddle.exp(x.squeeze())),
+    lambda x: paddle.diag(x.reshape(paddle.shape(x.squeeze()))),
 ])
 def test_rank_known_at_run_time_only_is_refused(tmp_path, capfd, net):
     """A vector or a matrix: squeeze() keeps the dynamic dimensions declared."""

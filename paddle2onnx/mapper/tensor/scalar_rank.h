@@ -100,10 +100,14 @@ inline bool IsRankUncertain(const PaddlePirParser& parser,
     if (!visited.insert(op).second) continue;
     if (DeclaresWrongRank(parser, *op)) return true;
     if (op->name() == "pd_op.reshape" || op->name() == "pd_op.reshape_") {
-      // The length of the shape it is given is the rank of the result.
+      // The length of the shape it is given is the rank of the result, and is
+      // as certain as what that shape is computed from.
       auto length = parser.GetTensorInfo(std::string(),
                                          op->operand_source(1).type()).shape;
-      if (length.size() == 1 && length[0] >= 0) continue;
+      if (length.size() == 1 && length[0] >= 0) {
+        pending.push_back(op->operand_source(1));
+        continue;
+      }
     }
     for (auto& source : op->operands_source()) pending.push_back(source);
   }
