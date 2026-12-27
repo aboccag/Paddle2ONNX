@@ -151,3 +151,32 @@ def test_same_padding_on_a_dynamic_size_is_refused(tmp_path, capfd, size):
     captured = capfd.readouterr()
     assert "SAME padding is not supported on a dynamic size" in (
         captured.out + captured.err)
+
+
+@pytest.mark.parametrize("n", [5, 6, 7, 8])
+@pytest.mark.parametrize("stride,dilation,output_padding", [
+    (1, 1, 0), (2, 1, 0), (3, 1, 0), ((1, 2), 1, 0), (1, 2, 0), (2, 2, 0),
+    (2, 1, 1), (3, 1, 2)])
+@pytest.mark.parametrize("kernel", [1, 2, 3, 4, 5])
+def test_same_padding_without_a_size(tmp_path, kernel, stride, dilation,
+                                     output_padding, n):
+    class Same(paddle.nn.Layer):
+        def __init__(self):
+            super().__init__()
+            self.w = self.create_parameter([4, 2, kernel, kernel])
+
+        def forward(self, x):
+            return paddle.nn.functional.conv2d_transpose(
+                x, self.w, stride=stride, padding="SAME", dilation=dilation,
+                output_padding=output_padding)
+
+    x = [image(2, 4, n, n + 2)]
+    path = check(Same(), x, tmp_path, static(x), atol=ATOL)
+    node = [m for m in onnx.load(path).graph.node if m.op_type == "ConvTranspose"][0]
+    # The graph is only another one where auto_pad was wrong.
+    strides = stride if isinstance(stride, tuple) else (stride, stride)
+    right = dilation == 1 and all(
+        max((-(-i // s) - 1) * s + kernel - i, 0)
+        == max(kernel - s + output_padding, 0)
+        for i, s in zip((n, n + 2), strides))
+    assert any(a.name == "auto_pad" for a in node.attribute) == right

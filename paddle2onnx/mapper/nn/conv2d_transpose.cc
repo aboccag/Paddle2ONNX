@@ -45,10 +45,11 @@ bool Conv2dTransposeMapper::HasOutputSize() {
   return !IsConstantInput("output_size") || !ConstantOutputSize().empty();
 }
 
-bool Conv2dTransposeMapper::ResolveSamePadding() {
+bool Conv2dTransposeMapper::ResolveSamePadding(bool has_output_size) {
   auto size = ConstantOutputSize();
   auto input_shape = GetInput("Input")[0].shape;
   auto kernel_shape = GetInput("Filter")[0].shape;
+  if (input_shape[2] <= 0 || input_shape[3] <= 0) return false;
   bool is_auto_pad = dilations_[0] == 1 && dilations_[1] == 1;
   std::vector<int64_t> pads(4);
   for (int i = 0; i < 2; ++i) {
@@ -58,9 +59,19 @@ bool Conv2dTransposeMapper::ResolveSamePadding() {
         std::max(((in + s - 1) / s - 1) * s + k - in, static_cast<int64_t>(0));
     pads[i] = total / 2;
     pads[i + 2] = total - total / 2;
-    // auto_pad gives in * s, and cuts k - s off in two halves.
-    is_auto_pad = is_auto_pad && size[i % size.size()] == in * s && k >= s &&
-                  pads[i] == (k - s) / 2;
+    // auto_pad cuts k - s off in two halves, which leaves in * s, and counts
+    // the output_padding in. It cuts nothing where that is negative.
+    if (has_output_size) {
+      is_auto_pad = is_auto_pad && size[i % size.size()] == in * s && k >= s &&
+                    pads[i] == (k - s) / 2;
+    } else {
+      const int64_t extra =
+          output_padding_.empty()
+              ? 0
+              : output_padding_[i % output_padding_.size()];
+      is_auto_pad = is_auto_pad &&
+                    total == std::max(k - s + extra, static_cast<int64_t>(0));
+    }
   }
   if (is_auto_pad) return false;
   paddings_ = pads;
@@ -130,8 +141,9 @@ int32_t Conv2dTransposeMapper::GetMinOpsetVersion(bool verbose) {
 
 void Conv2dTransposeMapper::Opset7() {
   bool has_output_size = HasOutputSize();
-  if (has_output_size && padding_algorithm_ == "SAME") {
-    has_output_size = ResolveSamePadding();
+  if (in_pir_mode && padding_algorithm_ == "SAME") {
+    // Where auto_pad says it all, there is no output_size left to see to.
+    has_output_size = ResolveSamePadding(has_output_size) && has_output_size;
   }
   auto kernel_info = GetInput("Filter");
   auto input_info = GetInput("Input");
