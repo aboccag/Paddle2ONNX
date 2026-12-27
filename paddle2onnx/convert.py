@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import os
 import paddle
 import tempfile
@@ -188,8 +189,11 @@ def _replace_files(moves, backup_dir):
 def _save(save_file, write):
     """write(path) a file, then put it in the place of save_file.
 
-    What is at save_file stays until the new file is complete.
+    What is at save_file stays until the new file is complete, unless it cannot
+    be replaced (a mount point, a directory that is read-only): it is then
+    written in place.
     """
+    in_place = (errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY, errno.EXDEV)
     target = os.path.realpath(save_file)
     folder = None
     if not os.path.exists(target) or (
@@ -199,8 +203,9 @@ def _save(save_file, write):
             folder = tempfile.mkdtemp(
                 prefix=".paddle2onnx_", dir=os.path.dirname(target)
             )
-        except PermissionError:  # a writable file in a directory that is not
-            pass
+        except OSError as error:
+            if error.errno not in in_place:
+                raise
     if folder is None:
         write(save_file)
         return
@@ -209,7 +214,12 @@ def _save(save_file, write):
         write(path)
         if os.path.exists(target):
             shutil.copymode(target, path)
-        os.replace(path, target)
+        try:
+            os.replace(path, target)
+        except OSError as error:
+            if error.errno not in in_place:
+                raise
+            write(save_file)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 

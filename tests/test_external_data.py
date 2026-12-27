@@ -17,8 +17,10 @@ The large model takes about 12 GB of memory, so it is converted only when
 P2O_TEST_LARGE_MODEL=1.
 """
 
+import errno
 import gc
 import os
+import tempfile
 
 import numpy as np
 import onnx
@@ -304,3 +306,33 @@ def test_a_small_model_keeps_the_link_and_the_mode(tmp_path, source):
     assert (out / "a.onnx").is_symlink()
     assert (out / "real.onnx").stat().st_mode & 0o777 == 0o600
     assert is_net(out / "real.onnx", 1)
+
+
+@pytest.mark.parametrize("optimize_tool", ["None", "onnxoptimizer"])
+@pytest.mark.parametrize("where,code", [
+    ("replace", errno.EBUSY), ("mkdtemp", errno.EROFS), ("mkdtemp", errno.EACCES)])
+def test_a_small_model_that_cannot_be_replaced(tmp_path, source, monkeypatch, where,
+                                               code, optimize_tool):
+    """A file mounted on its own, or in a directory that is read-only."""
+    out = tmp_path / "out"
+    source(out / "a.onnx", 0)
+    inode = os.stat(out / "a.onnx").st_ino
+    mkdtemp = tempfile.mkdtemp
+
+    def refuse(*args, **kwargs):
+        raise OSError(code, os.strerror(code))
+
+    def refuse_there(*args, **kwargs):
+        if str(kwargs.get("dir")) == str(out):
+            refuse()
+        return mkdtemp(*args, **kwargs)
+
+    if where == "replace":
+        monkeypatch.setattr(os, "replace", refuse)
+    else:
+        monkeypatch.setattr(tempfile, "mkdtemp", refuse_there)
+    source(out / "a.onnx", 1, optimize_tool=optimize_tool)
+    monkeypatch.undo()
+    assert os.stat(out / "a.onnx").st_ino == inode
+    assert is_net(out / "a.onnx", 1)
+    assert os.listdir(out) == ["a.onnx"]
