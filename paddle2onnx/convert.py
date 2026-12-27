@@ -98,6 +98,22 @@ def _restore_io_shapes(folded_graph, original_graph):
                 vi.type.CopyFrom(declared[vi.name])
 
 
+def _external_data_name(save_file, external_file):
+    """Name of the file for the weights of a model over protobuf's 2 GiB limit.
+
+    The graph refers to it by name, relative to its own directory.
+    """
+    if not external_file:
+        return os.path.basename(save_file) + ".data"
+    data_dir, name = os.path.split(os.path.abspath(external_file))
+    if data_dir != os.path.dirname(os.path.abspath(save_file)):
+        raise ValueError(
+            f"external_file ({external_file}) must be in the directory of "
+            f"save_file ({save_file})."
+        )
+    return name
+
+
 def get_tmp_dir_and_file(model_filename, suffix=""):
     global PADDLE2ONNX_EXPORT_TEMP_DIR
     if PADDLE2ONNX_EXPORT_TEMP_DIR is None:
@@ -221,6 +237,17 @@ def export(
         )
         params_filename = ""
 
+    # The exporter writes the external data itself, and only when the model is
+    # over the limit. It does so in a directory of its own, so that a failed
+    # conversion does not overwrite the data of the model it was to replace.
+    staging_dir = None
+    has_external_data = False
+    if save_file is not None:
+        save_dir = os.path.dirname(os.path.abspath(save_file))
+        data_name = _external_data_name(save_file, external_file)
+        staging_dir = tempfile.mkdtemp(prefix=".paddle2onnx_", dir=save_dir)
+        external_file = os.path.join(staging_dir, data_name)
+
     try:
         if model_filename.endswith(".pdmodel"):
             # translate old ir program to pir program
@@ -315,11 +342,16 @@ def export(
                 external_file,
                 export_fp16_model,
             )
+        if onnx_model_str and staging_dir and os.path.exists(external_file):
+            has_external_data = True
+            os.replace(external_file, os.path.join(save_dir, data_name))
     except Exception as error:
         logging.error(f"Failed to convert PaddlePaddle model: {error}.")
         logging.error(traceback.print_exc())
         raise
     finally:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
         if (
             os.environ.get("P2O_KEEP_TEMP_MODEL", "0").lower()
             not in [
@@ -367,7 +399,18 @@ def export(
         #         )
         #         with open(save_file, "wb") as f:
         #             f.write(onnx_model_str)
-        if optimize_tool == "onnxoptimizer":
+        if has_external_data:
+            # Both tools serialise the whole model, which is what cannot be done
+            # here.
+            if optimize_tool in ("onnxoptimizer", "polygraphy"):
+                logging.warning(
+                    f"The model is over 2 GiB: {optimize_tool} is skipped, and "
+                    f"the weights are saved in {data_name}, which must stay "
+                    "beside the ONNX file."
+                )
+            with open(save_file, "wb") as f:
+                f.write(onnx_model_str)
+        elif optimize_tool == "onnxoptimizer":
             try:
                 logging.info(
                     "Try to perform optimization on the ONNX model with onnxoptimizer."

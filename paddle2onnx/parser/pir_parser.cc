@@ -435,7 +435,7 @@ bool PaddlePirParser::LoadParams(const std::string& path) {
 
       Weight weight;
 
-      int32_t numel = 1;
+      int64_t numel = 1;
       int32_t data_type = tensor_desc->data_type();
       weight.dtype = data_type;
       for (auto i = 0; i < tensor_desc->dims().size(); ++i) {

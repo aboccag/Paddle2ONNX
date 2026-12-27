@@ -966,10 +966,11 @@ void ModelExporter::SaveExternalData(::ONNX_NAMESPACE::GraphProto* graph,
   if (save_external) {
     *save_external = true;
   }
-  std::fstream f(external_file_path, std::ios::out);
+  std::ofstream f(external_file_path, std::ios::out | std::ios::binary);
   Assert(
       f.is_open(),
       "Failed to open: " + external_file_path + " file to save external data");
+  int64_t offset = 0;
   for (auto index = 0; index < graph->node_size(); index++) {
     auto node = graph->mutable_node(index);
     if (node->op_type() != "Constant") {
@@ -981,32 +982,39 @@ void ModelExporter::SaveExternalData(::ONNX_NAMESPACE::GraphProto* graph,
         continue;
       }
       auto tensor = attr->mutable_t();
-
-      if (tensor->raw_data().size() <= 128) {
+      const int64_t size = tensor->raw_data().size();
+      if (size <= 128) {
         continue;
       }
 
-      tensor->set_data_location(ONNX_NAMESPACE::TensorProto::EXTERNAL);
-      auto external_data = tensor->add_external_data();
-      external_data->set_key("location");
-      external_data->set_value(file_name);
+      // Large tensors start on a 64 KiB boundary, as the onnx package writes
+      // them, so that a runtime can map them; small ones on a boundary that
+      // suits any element type.
+      const int64_t alignment = size >= (1 << 20) ? (1 << 16) : 64;
+      const int64_t padding = (alignment - offset % alignment) % alignment;
+      f << std::string(padding, '\0');
+      offset += padding;
+      f.write(tensor->raw_data().data(), size);
 
-      external_data = tensor->add_external_data();
-      external_data->set_key("offset");
-      f.seekg(0, std::ios::end);
-      int64_t offset = f.tellg();
-      external_data->set_value(std::to_string(offset));
-      auto raw_data = tensor->raw_data();
-      f << raw_data;
-      external_data = tensor->add_external_data();
-      external_data->set_key("length");
-      int64_t raw_datas_size = raw_data.size();
-      external_data->set_value(std::to_string(raw_datas_size));
+      auto add_entry = [tensor](const std::string& key,
+                                const std::string& value) {
+        auto entry = tensor->add_external_data();
+        entry->set_key(key);
+        entry->set_value(value);
+      };
+      tensor->set_data_location(ONNX_NAMESPACE::TensorProto::EXTERNAL);
+      add_entry("location", file_name);
+      add_entry("offset", std::to_string(offset));
+      add_entry("length", std::to_string(size));
       tensor->clear_raw_data();
+      offset += size;
     }
   }
   f.close();
+  // A full disk must not leave a graph that points at missing bytes.
+  Assert(!f.fail(), "Failed to write external data to " + external_file_path);
 }
+
 void ModelExporter::ONNXChecker(const ONNX_NAMESPACE::ModelProto& model) {
   // TODO(jiangjiajun)
   // If we need to integrate with framework
@@ -1078,9 +1086,18 @@ std::string ModelExporter::Run(const PaddlePirParser& pir_parser,
                                  &outputs,
                                  false,
                                  false);
-  *onnx_model_.mutable_graph() = share_graph;
+  *onnx_model_.mutable_graph() = std::move(share_graph);
   if (enable_onnx_checker) {
     ONNXChecker(onnx_model_);
+  }
+  // Protobuf cannot serialise 2 GiB or more, so past that the weights go to a
+  // file beside the graph. The checker has run by now: it saw them in place.
+  if (onnx_model_.ByteSizeLong() > INT_MAX) {
+    Assert(!external_file.empty(),
+           "The ONNX model is bigger than 2 GiB, the limit of protobuf, and "
+           "external_file, the file to save its weights to, is not set.");
+    SaveExternalData(
+        onnx_model_.mutable_graph(), external_file, save_external);
   }
   std::string out;
   if (!onnx_model_.SerializeToString(&out)) {
