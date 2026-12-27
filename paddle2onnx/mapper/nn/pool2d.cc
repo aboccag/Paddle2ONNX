@@ -41,6 +41,51 @@ inline std::vector<int64_t> NhwcShapeToNchw(const std::vector<int64_t>& shape) {
 }
 }  // namespace
 
+bool Pool2dMapper::IsMaskUsed() const {
+  if (!in_pir_mode ||
+      convert_pir_op_name(OpType()) != "max_pool2d_with_index") {
+    return false;
+  }
+  auto op = if_in_cf_block ? pir_parser_->sub_blocks_ops[pir_op_idx_]
+                           : pir_parser_->global_blocks_ops[pir_op_idx_];
+  return op->num_results() > 1 && !op->result(1).use_empty();
+}
+
+// Both count the indices row by row, but Paddle within one H x W plane and
+// ONNX over the whole N x C x H x W tensor: the remainder by H * W is Paddle's.
+void Pool2dMapper::MaxPoolWithMask() {
+  auto x_info = GetInput("X");
+  auto out_info = GetOutput("Out");
+  auto mask_info = GetOutput("Mask");
+
+  // float64 stays float64: rounding it would make ties of distinct values and
+  // move the indices.
+  auto x = x_info[0].name;
+  auto dtype = x_info[0].dtype;
+  if (dtype != P2ODataType::FP32 && dtype != P2ODataType::FP64) {
+    x = helper_->AutoCast(x, dtype, P2ODataType::FP32);
+    dtype = P2ODataType::FP32;
+  }
+  auto node = helper_->MakeNode("MaxPool", {x}, 2);
+  AddAttribute(node, "kernel_shape", k_size_);
+  AddAttribute(node, "strides", strides_);
+  AddAttribute(node,
+               "pads",
+               std::vector<int64_t>{pads_[0], pads_[1], pads_[0], pads_[1]});
+  AddAttribute(node, "ceil_mode", static_cast<int64_t>(ceil_mode_));
+  helper_->AutoCast(
+      node->output(0), out_info[0].name, dtype, out_info[0].dtype);
+
+  auto shape = helper_->MakeNode("Shape", {x})->output(0);
+  auto plane = helper_->Slice(shape, {0}, {2}, {4});
+  auto plane_size = helper_->MakeNode("ReduceProd", {plane})->output(0);
+  auto mask = helper_->MakeNode("Mod", {node->output(1), plane_size});
+  helper_->AutoCast(mask->output(0),
+                    mask_info[0].name,
+                    P2ODataType::INT64,
+                    mask_info[0].dtype);
+}
+
 void Pool2dMapper::ExactAdaptiveAvgPool(
     const std::vector<TensorInfo>& input_info,
     const std::vector<TensorInfo>& output_info) {
@@ -345,6 +390,27 @@ int32_t Pool2dMapper::GetMinOpsetVersion(bool verbose) {
     }
   }
 
+  if (IsMaskUsed()) {
+    if (global_pooling_ || adaptive_) {
+      Error() << "The indices of a global or adaptive max pool are not "
+                 "supported."
+              << std::endl;
+      return -1;
+    }
+    // Only then does no window start past the input. Paddle keeps such a
+    // window, with -1 as its index, and ONNX drops it.
+    if (ceil_mode_ && (pads_[0] != 0 || pads_[1] != 0 ||
+                       k_size_[0] < strides_[0] || k_size_[1] < strides_[1])) {
+      Error() << "The indices of a max pool with ceil_mode are supported only "
+                 "without padding and with a stride within the kernel."
+              << std::endl;
+      return -1;
+    }
+    // MaxPool's ceil_mode and Mod.
+    Logger(verbose, 10) << RequireOpset(10) << std::endl;
+    return 10;
+  }
+
   if (global_pooling_ || (k_size_[0] == 1 && k_size_[1] == 1)) {
     if (ceil_mode_) {
       Logger(verbose, 10) << "While ceil_model is True, " << RequireOpset(10)
@@ -437,6 +503,11 @@ void Pool2dMapper::Opset7() {
       GetAttr("kernel_size", &k_size_);
   } else {
     GetAttr("ksize", &k_size_);
+  }
+
+  if (IsMaskUsed()) {
+    MaxPoolWithMask();
+    return;
   }
 
   bool is_1x1_kernel = true;

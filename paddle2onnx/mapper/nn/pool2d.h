@@ -92,6 +92,9 @@ class Pool2dMapper : public Mapper {
   void Opset7() override;
 
  private:
+  // Whether max_pool2d_with_index's second output, the indices, is read.
+  bool IsMaskUsed() const;
+  void MaxPoolWithMask();
   void ExactAdaptiveAvgPool(const std::vector<TensorInfo>& input_info,
                             const std::vector<TensorInfo>& output_info);
   void AdaptivePool(const std::vector<TensorInfo>& input_info,
