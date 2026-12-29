@@ -156,11 +156,14 @@ class GeluMapper : public Mapper {
              OnnxHelper* helper,
              int64_t block_id,
              int64_t op_id)
-      : Mapper(p, helper, block_id, op_id) {}
+      : Mapper(p, helper, block_id, op_id) {
+    ReadApproximate();
+  }
 
   GeluMapper(const PaddlePirParser& p, OnnxHelper* helper, int64_t i, bool c)
       : Mapper(p, helper, i, c) {
     in_pir_mode = true;
+    ReadApproximate();
   }
 
   int32_t GetMinOpsetVersion(bool verbose) override {
@@ -169,6 +172,15 @@ class GeluMapper : public Mapper {
   }
 
   void Opset9() override;
+
+ private:
+  void ReadApproximate() {
+    if (HasAttr("approximate")) {
+      GetAttr("approximate", &approximate_);
+    }
+  }
+  // Paddle's default is the exact form, with erf; true asks for the tanh one.
+  bool approximate_ = false;
 };
 
 class SoftMaxMapper : public Mapper {

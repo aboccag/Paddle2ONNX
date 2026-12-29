@@ -219,9 +219,25 @@ void GeluMapper::Opset9() {
 
   // the computation formula follows
   // https://www.paddlepaddle.org.cn/documentation/docs/zh/api/paddle/nn/functional/gelu_cn.html#gelu
-  auto erf0 = helper_->MakeNode("Div", {input_name, sqrt_2});
-  auto erf1 = helper_->MakeNode("Erf", {erf0->output(0)});
-  auto gelu0 = helper_->MakeNode("Add", {erf1->output(0), const_1});
+  // exact: 0.5 * x * (1 + erf(x / sqrt(2)))
+  // approximate: 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
+  std::string curve;
+  if (approximate_) {
+    auto cube_scale = helper_->Constant(
+        {}, ONNX_NAMESPACE::TensorProto::FLOAT, 0.044715);
+    auto angle_scale = helper_->Constant(
+        {}, ONNX_NAMESPACE::TensorProto::FLOAT, 0.7978845608028654);
+    auto square = helper_->MakeNode("Mul", {input_name, input_name});
+    auto cube = helper_->MakeNode("Mul", {square->output(0), input_name});
+    auto scaled = helper_->MakeNode("Mul", {cube->output(0), cube_scale});
+    auto sum = helper_->MakeNode("Add", {input_name, scaled->output(0)});
+    auto angle = helper_->MakeNode("Mul", {sum->output(0), angle_scale});
+    curve = helper_->MakeNode("Tanh", {angle->output(0)})->output(0);
+  } else {
+    auto erf0 = helper_->MakeNode("Div", {input_name, sqrt_2});
+    curve = helper_->MakeNode("Erf", {erf0->output(0)})->output(0);
+  }
+  auto gelu0 = helper_->MakeNode("Add", {curve, const_1});
   auto gelu1 = helper_->MakeNode("Mul", {input_name, gelu0->output(0)});
 
   if (input_info[0].dtype != P2ODataType::FP32) {
